@@ -66,8 +66,7 @@ account plan and resource usage.
 ## Manual takeover
 
 Set CONTROL_BOT_TOKEN as a private Railway variable for @nikolaystop_bot.
-The bot accepts private commands only from the personal account owner and the
-resolved @Nikolay_Vasilenk0 Telegram user ID. Open the bot and send /start.
+The bot accepts private commands from the personal account owner, @Nikolay_Vasilenk0 and @temple_manager, resolved to Telegram user IDs at startup. Open the bot and send /start.
 The Остановить button replies exactly «остановил»; Продолжить replies
 «продолжил работу». /stop, /resume and /status are also available.
 
@@ -98,13 +97,24 @@ resumes the specific chat. Drafts remain saved, regular order forwarding for tha
 customer is held, and the operator notice can still reach Nikolay. Other customer
 chats continue normally. The global Resume button never clears individual pauses.
 
-@nikolaystop_bot sends Nikolay a separate Russian message for each handoff, with
+@nikolaystop_bot sends each authorized administrator a separate Russian message for each handoff, with
 Telegram ID, username, the problem, original message and pause time (explicit UTC).
-The message has a «Продолжить для этого клиента» button; only the resolved Nikolay
-account may use it. Resuming updates the card and records the resume time. Messages
+The message has a «Продолжить для этого клиента» button; any authorized administrator may use it. Resuming updates the card and records the resume time. Messages
 received during the individual pause are not replayed. Old cards cannot resume a
 newer pause for the same customer. Individual pauses survive process restarts.
 
 Nikolay must have pressed Start in @nikolaystop_bot so Telegram permits the bot to
 send him cards. Failed card notifications remain queued for retry; /start or /status
 also lists active paused chats. Bot notification errors log types rather than tokens.
+
+## Missing-card recovery
+
+The authorized admins are the personal account owner, @Nikolay_Vasilenk0 and
+@temple_manager. Every authorized admin can see and resume all paused customer
+chats through /start, /status, /paused or the «Клиенты на паузе» button.
+The fallback command /resume_client TELEGRAM_ID resumes a customer without needing
+the original message. Automatic notifications have an independent durable delivery
+record for each admin, so one person who has not started the bot cannot block others.
+Existing active pauses automatically receive delivery records for newly added admins.
+Each admin must press Start in the control bot before Telegram permits direct
+notifications to that account. Telegram errors are logged as safe reason codes.

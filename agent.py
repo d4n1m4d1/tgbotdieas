@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import time
 from typing import Literal
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
@@ -35,7 +36,10 @@ FIELD_LABELS = {
 REQUIRED_FIELDS = ('address', 'phone', 'model')
 CONFIRMATIONS = {'подтверждаю', 'подтверждаю заказ', 'да', 'да подтверждаю', 'да подтверждаю заказ', 'confirm', 'yes'}
 CANCELLATIONS = {'отмена', 'отменить', 'отменить заказ', '/cancel'}
-CONTROL_BUTTONS = [[Button.inline('Остановить', b'pause'), Button.inline('Продолжить', b'resume')]]
+CONTROL_BUTTONS = [
+    [Button.inline('Остановить', b'pause'), Button.inline('Продолжить', b'resume')],
+    [Button.inline('Клиенты на паузе', b'paused_clients')],
+]
 
 
 class Extraction(BaseModel):
@@ -89,6 +93,11 @@ def init_db():
             resumed_at REAL NOT NULL DEFAULT 0, bot_notified INTEGER NOT NULL DEFAULT 0,
             notify_attempts INTEGER NOT NULL DEFAULT 0, next_notify REAL NOT NULL DEFAULT 0)''')
         db.execute('CREATE UNIQUE INDEX IF NOT EXISTS one_active_client_pause ON client_pauses(chat_id) WHERE active=1')
+        db.execute('''CREATE TABLE IF NOT EXISTS control_notice_delivery (
+            pause_id INTEGER NOT NULL, admin_id INTEGER NOT NULL,
+            sent INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt REAL NOT NULL DEFAULT 0, last_error TEXT,
+            PRIMARY KEY(pause_id, admin_id))''')
         db.execute('''CREATE TABLE IF NOT EXISTS automation_state (
             id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 0,
             revision INTEGER NOT NULL DEFAULT 0, ignore_before REAL NOT NULL DEFAULT 0)''')
@@ -160,33 +169,55 @@ def configure_control_bot(bot, allowed_ids, automation_lock, in_flight, seller_i
                     task.cancel()
         return 'остановил' if paused else 'продолжил работу'
 
-    @bot.on(events.NewMessage(incoming=True, pattern=r'^/(start|status|stop|resume)(?:@\w+)?(?:\s|$)'))
+    async def show_paused(event):
+        with connection() as db:
+            paused_clients = db.execute('SELECT * FROM client_pauses WHERE active=1 ORDER BY paused_at DESC').fetchall()
+        if not paused_clients:
+            await event.respond('Клиентов на паузе нет.', buttons=CONTROL_BUTTONS)
+        for row in paused_clients:
+            await event.respond(client_card(row), buttons=client_buttons(row[0]), parse_mode=None, link_preview=False)
+            with connection() as db, db:
+                db.execute('''INSERT INTO control_notice_delivery (pause_id, admin_id, sent) VALUES (?, ?, 1)
+                    ON CONFLICT(pause_id, admin_id) DO UPDATE SET sent=1, last_error=NULL''',
+                           (row[0], event.sender_id))
+                db.execute('UPDATE client_pauses SET bot_notified=1 WHERE id=?', (row[0],))
+
+    @bot.on(events.NewMessage(incoming=True, pattern=r'^/(start|status|stop|resume|paused|resume_client)(?:@\w+)?(?:\s|$)'))
     async def control_command(event):
         if not authorized(event):
             return
         name = event.raw_text.split()[0].split('@')[0].casefold()
+        if name == '/resume_client':
+            try:
+                chat_id = int(event.raw_text.split()[1])
+            except (IndexError, ValueError):
+                await event.respond('Напишите /resume_client и Telegram ID клиента, например: /resume_client 123456789')
+                return
+            async with automation_lock:
+                with connection() as db:
+                    row = db.execute('SELECT id FROM client_pauses WHERE chat_id=? AND active=1', (chat_id,)).fetchone()
+                changed = bool(row and resume_client(row[0]))
+            await event.respond(f'продолжил работу с клиентом {chat_id}' if changed else 'Для этого клиента нет активной паузы.',
+                                buttons=CONTROL_BUTTONS)
+            return
         if name in {'/stop', '/resume'}:
             status = await switch(name == '/stop')
         else:
             status = 'Сейчас остановлен. Можно отвечать вручную.' if automation_state()[0] else 'Сейчас работаю.'
         await event.respond(status, buttons=CONTROL_BUTTONS)
-        if event.sender_id == seller_id and name in {'/start', '/status'}:
-            with connection() as db:
-                paused_clients = db.execute('SELECT * FROM client_pauses WHERE active=1 ORDER BY paused_at DESC').fetchall()
-            for row in paused_clients:
-                await event.respond(client_card(row), buttons=client_buttons(row[0]), parse_mode=None, link_preview=False)
-                with connection() as db, db:
-                    db.execute('UPDATE client_pauses SET bot_notified=1 WHERE id=?', (row[0],))
+        if name in {'/start', '/status', '/paused'}:
+            await show_paused(event)
 
-    @bot.on(events.CallbackQuery(data=lambda data: data in {b'pause', b'resume'} or data.startswith(b'resume_client:')))
+    @bot.on(events.CallbackQuery(data=lambda data: data in {b'pause', b'resume', b'paused_clients'} or data.startswith(b'resume_client:')))
     async def control_callback(event):
         if not authorized(event):
             await event.answer('Нет доступа', alert=True)
             return
+        if event.data == b'paused_clients':
+            await event.answer()
+            await show_paused(event)
+            return
         if event.data.startswith(b'resume_client:'):
-            if event.sender_id != seller_id:
-                await event.answer('Этот диалог может возобновить только Николай.', alert=True)
-                return
             try:
                 pause_id = int(event.data.split(b':', 1)[1])
             except ValueError:
@@ -546,39 +577,68 @@ async def send_control_card(token, seller_id, row):
     def send():
         request = Request('https://api.telegram.org/bot' + token + '/sendMessage',
                           data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
-        with urlopen(request, timeout=20) as response:
-            result = json.load(response)
+        try:
+            with urlopen(request, timeout=20) as response:
+                result = json.load(response)
+        except HTTPError as exc:
+            try:
+                description = json.load(exc).get('description', '').casefold()
+            except Exception:
+                description = ''
+            reason = ('user_must_start_bot' if 'chat not found' in description or 'initiate conversation' in description
+                      else 'bot_blocked' if 'blocked' in description else 'telegram_rejected')
+            raise ControlNotificationError(exc.code, reason) from None
         if not result.get('ok'):
             raise RuntimeError('Control notification rejected')
     await asyncio.to_thread(send)
 
 
-async def deliver_control_notice(token, seller_id, send=send_control_card):
-    with connection() as db:
-        row = db.execute('''SELECT * FROM client_pauses WHERE bot_notified=0 AND next_notify<=?
-            ORDER BY id LIMIT 1''', (time.time(),)).fetchone()
-    if row is None:
+class ControlNotificationError(Exception):
+    def __init__(self, status, reason):
+        self.status, self.reason = status, reason
+
+
+async def deliver_control_notice(token, seller_id, send=send_control_card, admin_ids=None):
+    recipients = set(admin_ids) if admin_ids is not None else {seller_id}
+    with connection() as db, db:
+        # Fan out separately: an admin who has not pressed Start cannot block other admins.
+        for admin_id in recipients:
+            db.execute('''INSERT OR IGNORE INTO control_notice_delivery (pause_id, admin_id)
+                SELECT id, ? FROM client_pauses WHERE active=1 OR bot_notified=0''', (admin_id,))
+        db.execute('''UPDATE control_notice_delivery SET sent=1 WHERE pause_id IN
+            (SELECT id FROM client_pauses WHERE active=0)''')
+        jobs = db.execute('''SELECT pause_id, admin_id, attempts FROM control_notice_delivery
+            WHERE sent=0 AND next_attempt<=? ORDER BY next_attempt, pause_id, admin_id''', (time.time(),)).fetchall()
+        job = next((item for item in jobs if item[1] in recipients), None)
+        row = db.execute('SELECT * FROM client_pauses WHERE id=?', (job[0],)).fetchone() if job else None
+    if job is None or row is None:
         return False
+    pause_id, admin_id, attempts = job
     try:
-        await send(token, seller_id, row)
+        await send(token, admin_id, row)
         with connection() as db, db:
+            db.execute('UPDATE control_notice_delivery SET sent=1, last_error=NULL WHERE pause_id=? AND admin_id=?',
+                       (pause_id, admin_id))
             db.execute('UPDATE client_pauses SET bot_notified=1 WHERE id=?', (row[0],))
         print('[Client pause card sent]', flush=True)
     except Exception as exc:
+        reason = (f'Telegram {exc.status} {exc.reason}' if isinstance(exc, ControlNotificationError)
+                  else type(exc).__name__)
         with connection() as db, db:
-            db.execute('UPDATE client_pauses SET notify_attempts=notify_attempts+1, next_notify=? WHERE id=?',
-                       (time.time() + min(3600, 15 * 2 ** min(row[9], 8)), row[0]))
-        print('[Control notification retry] ' + type(exc).__name__, flush=True)
+            db.execute('''UPDATE control_notice_delivery SET attempts=attempts+1, next_attempt=?, last_error=?
+                WHERE pause_id=? AND admin_id=?''',
+                       (time.time() + min(3600, 15 * 2 ** min(attempts, 8)), reason, pause_id, admin_id))
+        print('[Control notification retry] ' + reason, flush=True)
     return True
 
 
-async def outbox_worker(tg, recipient, automation_lock, control_token=None, seller_id=None):
+async def outbox_worker(tg, recipient, automation_lock, control_token=None, seller_id=None, admin_ids=None):
     while True:
         try:
             async with automation_lock:
                 worked = await deliver_one(tg, recipient)
             if control_token:
-                worked = await deliver_control_notice(control_token, seller_id) or worked
+                worked = await deliver_control_notice(control_token, seller_id, admin_ids=admin_ids) or worked
         except Exception as exc:
             worked = False
             print('[Outbox error] ' + type(exc).__name__, flush=True)
@@ -602,6 +662,7 @@ async def main():
     control_bot = None
     automation_lock = asyncio.Lock()
     in_flight = set()
+    control_admin_ids = set()
     try:
         if os.getenv('TG_SESSION'):
             await tg.connect()
@@ -616,10 +677,18 @@ async def main():
         control_token = os.getenv('CONTROL_BOT_TOKEN')
         if control_token:
             owner = await tg.get_me()
+            control_admin_ids = {owner.id, seller.id}
+            try:
+                manager = await tg.get_entity('temple_manager')
+                if not getattr(manager, 'bot', False) and hasattr(manager, 'first_name'):
+                    control_admin_ids.add(manager.id)
+                    print('[Control admin] @temple_manager authorized.', flush=True)
+            except Exception as exc:
+                print('[Control admin lookup] @temple_manager: ' + type(exc).__name__, flush=True)
             control_bot = TelegramClient(StringSession(), int(os.environ['TG_API_ID']), os.environ['TG_API_HASH'])
-            configure_control_bot(control_bot, {owner.id, seller.id}, automation_lock, in_flight, seller.id)
+            configure_control_bot(control_bot, control_admin_ids, automation_lock, in_flight, seller.id)
             await control_bot.start(bot_token=control_token)
-            print('[Control bot] Ready; private access restricted to account owner and seller.', flush=True)
+            print('[Control bot] Ready; private access restricted to authorized administrators.', flush=True)
 
         @tg.on(events.NewMessage(incoming=True))
         async def handle(event):
@@ -669,7 +738,7 @@ async def main():
             except Exception as exc:
                 print('[Error] Message processing failed: ' + type(exc).__name__, flush=True)
 
-        worker = asyncio.create_task(outbox_worker(tg, recipient, automation_lock, control_token, seller.id))
+        worker = asyncio.create_task(outbox_worker(tg, recipient, automation_lock, control_token, seller.id, control_admin_ids))
         print(f'Perfume sales agent running with {GEMINI_MODEL}; cash only; delivery usually 16:00 and 20:00.', flush=True)
         await tg.run_until_disconnected()
     finally:

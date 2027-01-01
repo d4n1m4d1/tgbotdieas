@@ -432,7 +432,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(requests[0][:2], (202, 101))
         self.assertIn('Проблема:', requests[0][2])
 
-    def test_only_nikolay_can_resume_and_stale_button_is_safe(self):
+    def test_authorized_admins_can_resume_and_stale_button_is_safe(self):
         self.handoff()
         first_id = self.rows('client_pauses')[0][0]
 
@@ -459,7 +459,7 @@ class WorkflowTests(unittest.TestCase):
             bot = Bot()
             agent.configure_control_bot(bot, {101, 202}, asyncio.Lock(), set(), seller_id=202)
             callback = bot.handlers[1]
-            owner = Event(101, first_id)
+            owner = Event(303, first_id)
             await callback(owner)
             self.assertTrue(agent.client_state(101)[0])
             self.assertEqual(owner.edits, [])
@@ -472,8 +472,61 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotEqual(second_id, first_id)
             await callback(Event(202, first_id))
             self.assertTrue(agent.client_state(101)[0])
-            await callback(Event(202, second_id))
+            await callback(Event(101, second_id))
             self.assertFalse(agent.client_state(101)[0])
+        asyncio.run(scenario())
+
+    def test_failed_admin_notification_does_not_block_other_admins(self):
+        self.handoff()
+        notified = []
+        async def send(token, admin_id, row):
+            if admin_id == 9001:
+                raise agent.ControlNotificationError(403, 'user_must_start_bot')
+            notified.append(admin_id)
+        async def scenario():
+            for _ in range(4):
+                await agent.deliver_control_notice('test', 9002, send, {9001, 9002, 9003})
+        asyncio.run(scenario())
+        self.assertEqual(notified, [9002, 9003])
+        with agent.connection() as db:
+            statuses = db.execute('SELECT admin_id, sent FROM control_notice_delivery ORDER BY admin_id').fetchall()
+        self.assertEqual(statuses, [(9001, 0), (9002, 1), (9003, 1)])
+
+    def test_status_and_direct_resume_recover_missing_card_for_all_admins(self):
+        self.handoff(chat=101)
+        self.handoff(chat=202)
+        class Bot:
+            def __init__(self):
+                self.handlers = []
+            def on(self, spec):
+                def register(handler):
+                    self.handlers.append(handler)
+                    return handler
+                return register
+        class Event:
+            def __init__(self, sender, text):
+                self.sender_id = self.chat_id = sender
+                self.raw_text = text
+                self.replies = []
+            async def respond(self, text, **kwargs):
+                self.replies.append(text)
+        async def scenario():
+            bot = Bot()
+            agent.configure_control_bot(bot, {9001, 9002, 9003}, asyncio.Lock(), set(), seller_id=9002)
+            command = bot.handlers[0]
+            for admin in (9001, 9002, 9003):
+                event = Event(admin, '/status')
+                await command(event)
+                self.assertTrue(any('Telegram ID клиента: 101' in text for text in event.replies))
+                self.assertTrue(any('Telegram ID клиента: 202' in text for text in event.replies))
+            outsider = Event(9004, '/resume_client 101')
+            await command(outsider)
+            self.assertTrue(agent.client_state(101)[0])
+            manager = Event(9003, '/resume_client 101')
+            await command(manager)
+            self.assertFalse(agent.client_state(101)[0])
+            self.assertTrue(agent.client_state(202)[0])
+            self.assertIn('продолжил работу с клиентом 101', manager.replies[0])
         asyncio.run(scenario())
 
     def test_retry_keeps_telegram_deduplication_id(self):
