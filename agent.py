@@ -82,6 +82,8 @@ class Extraction(BaseModel):
     action: Literal['catalog', 'order', 'question', 'other'] = 'other'
     question_topic: Literal['payment', 'delivery', 'pickup', 'delivery_fee', 'ordering', 'order_status', 'other'] = 'other'
     answer: str | None = Field(default=None, max_length=1200)
+    check_assortment: bool = False
+    shares_assortment: bool = False
     matched_model: str | None = None
     suggestions: list[str] = Field(default_factory=list)
     follow_up: str | None = Field(default=None, max_length=220)
@@ -422,6 +424,10 @@ def parse_catalog_prices(text):
     return prices
 
 
+def asks_catalog_check(text):
+    return bool(re.search(r'провер|перепровер|обнови|уточни.*налич|check|refresh', text, re.I))
+
+
 def prices_stale():
     return not _catalog_prices or time.time() - _catalog_prices_at > PRICE_REFRESH_INTERVAL
 
@@ -613,7 +619,7 @@ def catalog_reply(prices, extraction):
     options = catalog_options(prices, extraction.suggestions)
     answer = (extraction.answer or '').strip()
     if answer:
-        return '\n'.join(part for part in (answer, options or CATALOG_URL) if part)
+        return '\n'.join(part for part in (answer, options, CATALOG_URL if CATALOG_URL not in answer else '') if part)
     if options:
         return f'По вашему запросу в каталоге есть такие варианты:\n{options}\n{CATALOG_URL}'
     return f'Ассортимент:\n{CATALOG_URL}'
@@ -890,6 +896,8 @@ def process_message(chat_id, message_id, text, username, extraction, prices=None
                 'SELECT 1 FROM perfume_drafts WHERE chat_id=? AND updated_at>?',
                 (chat_id, time.time() - 86400)).fetchone():
             reply += '\n' + DELIVERY_FEE_NOTE
+        if (extraction.shares_assortment or extraction.suggestions) and CATALOG_URL not in reply:
+            reply += '\n' + CATALOG_URL
         db.execute('INSERT INTO parsed_logs (chat_id, message_id, message, parsed_json) VALUES (?, ?, ?, ?)',
                    (chat_id, message_id, text,
                     json.dumps({'extraction': extraction.model_dump(), 'reply': reply}, ensure_ascii=False)))
@@ -927,6 +935,9 @@ async def extract_message(ai, text, draft, prices=None, options=None, history=No
                              'catalog_post': _catalog_post_text[:16000] if prices else ''}, ensure_ascii=False),
         system_instruction=(
                 'You are the conversational assistant of a Russian-speaking disposable shop (одноразки). '
+                'Set check_assortment=true when the customer asks to check, recheck or refresh '
+                'availability or assortment, including indirect requests. Set shares_assortment=true '
+                'whenever your reply lists or discusses available models or flavors. '
                 'Read recent_turns for context, including what you just asked or suggested. Resolve short '
                 'replies, corrections and pronouns. The saved draft is authoritative. Do not revive old orders. '
                 'Sound like a thoughtful local chat assistant. Respond directly, no repeated greetings, '
@@ -1209,13 +1220,18 @@ async def main():
                             or (pending_operator(event.chat_id) and operator_answer(event.raw_text) is not None)):
                         extraction = Extraction()
                     else:
-                        catalog = await refresh_prices(tg)
+                        catalog = await refresh_prices(tg, force=asks_catalog_check(event.raw_text))
                         task = asyncio.create_task(extract_message(
                             ai, event.raw_text, draft_for(event.chat_id), catalog,
                             last_options(event.chat_id, catalog), recent_turns(event.chat_id)))
                         in_flight.add(task)
                         try:
                             extraction = await task
+                            if extraction.check_assortment and not asks_catalog_check(event.raw_text):
+                                catalog = await refresh_prices(tg, force=True)
+                                extraction = await extract_message(
+                                    ai, event.raw_text, draft_for(event.chat_id), catalog,
+                                    last_options(event.chat_id, catalog), recent_turns(event.chat_id))
                         except asyncio.CancelledError:
                             return
                         except (httpx.HTTPError, asyncio.TimeoutError, ValueError):
