@@ -24,13 +24,13 @@ class WorkflowTests(unittest.TestCase):
             return db.execute(f'SELECT * FROM {table}').fetchall()
 
     def full_order(self, number=1, username='customer', chat=101):
-        return self.message(number, 'Хочу парфюм', username, chat,
+        return self.message(number, 'Хочу одноразку', username, chat,
                             action='order', address='Тестовая улица, 1', phone='+7 700 000 00 00',
-                            model='Chanel №5', scent='цветочный')
+                            model='Elf Bar 600', flavor='манго')
 
     def test_catalog_no_order(self):
         reply = self.message(1, 'Что есть в наличии?', action='catalog')
-        self.assertIn(agent.CATALOG_URL, reply)
+        self.assertIn('https://t.me/TempleSmok/8', reply)
         self.assertNotIn('наличными', reply)
         self.assertNotIn('16:00', reply)
         self.assertNotIn('20:00', reply)
@@ -38,13 +38,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.rows('perfume_drafts'), [])
 
     def test_collect_across_messages_and_restart(self):
-        reply = self.message(1, 'Хочу Chanel №5', action='order', model='Chanel №5')
+        reply = self.message(1, 'Хочу Elf Bar 600', action='order', model='Elf Bar 600')
         self.assertIn('адрес', reply)
-        self.assertNotIn('название / модель парфюма,', reply)
+        self.assertNotIn('название / модель одноразки,', reply)
         agent.init_db()
         self.message(2, 'Тестовая улица 1, +77000000000', action='order',
                      address='Тестовая улица 1', phone='+77000000000')
-        reply = self.message(3, 'Цветочный', action='order', scent='цветочный')
+        reply = self.message(3, 'Манго', action='order', flavor='манго')
         self.assertIn('Всё верно?', reply)
         self.assertIn('@customer', reply)
         self.assertIn(agent.order_destination_label(), reply)
@@ -58,7 +58,7 @@ class WorkflowTests(unittest.TestCase):
         self.message(3, 'Да')
         rows = self.rows('perfume_outbox')
         self.assertEqual(len(rows), 1)
-        self.assertIn('Chanel №5', rows[0][3])
+        self.assertIn('Elf Bar 600', rows[0][3])
         self.assertIn('Тестовая улица', rows[0][3])
         self.assertIn('@customer', rows[0][3])
         self.assertIn('16:00 и 20:00', rows[0][3])
@@ -80,7 +80,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_invalid_phone_prevents_confirmation(self):
         reply = self.message(1, 'Заказ', action='order', address='Улица 1',
-                             phone='123', model='Chanel', scent='цветочный')
+                             phone='123', model='Elf Bar 600', flavor='манго')
         self.assertIn('номер телефона', reply)
         self.message(2, 'Подтверждаю')
         self.assertEqual(self.rows('perfume_outbox'), [])
@@ -120,17 +120,28 @@ class WorkflowTests(unittest.TestCase):
         agent.init_db()
         self.assertEqual(len(self.rows('parsed_logs')), 1)
 
-    def test_named_perfume_does_not_require_scent_twice(self):
-        self.message(1, 'Можно tom ford leather', action='order', model='tom ford leather')
-        self.message(2, 'Тестовая 3, +77777777, leather tom ford', action='order',
-                     address='Тестовая 3', phone='+77777777', model='leather tom ford')
-        reply = self.message(3, '+77000000000, leather tom ford', action='order',
-                             phone='+77000000000', model='leather tom ford')
-        self.assertIn('Всё верно?', reply)
-        self.assertIn('как в выбранной модели', reply)
+    def test_model_and_flavor_are_both_required(self):
+        reply = self.message(1, 'Хочу Elf Bar 600', action='order', model='Elf Bar 600')
+        self.assertIn('вкус', reply)
+        self.message(2, 'Тестовая 3, +77000000000', action='order',
+                     address='Тестовая 3', phone='+77000000000')
+        reply = self.message(3, 'Подтверждаю')
+        self.assertIn('вкус', reply)
         self.assertEqual(self.rows('perfume_outbox'), [])
-        self.message(4, 'Подтверждаю')
+        reply = self.message(4, 'Манго', action='order', flavor='манго')
+        self.assertIn('Всё верно?', reply)
+        self.assertIn('Вкус: манго', reply)
+        self.assertIn('Название / модель одноразки: Elf Bar 600', reply)
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        self.message(5, 'Подтверждаю')
         self.assertEqual(len(self.rows('perfume_outbox')), 1)
+        self.assertIn('Вкус: манго', self.rows('perfume_outbox')[0][3])
+
+    def test_model_and_flavor_are_requested_together(self):
+        reply = self.message(1, 'Заказ', action='order',
+                             address='Тестовая 3', phone='+77000000000')
+        self.assertIn('модель одноразки', reply)
+        self.assertIn('вкус', reply)
 
     def test_old_stuck_draft_recovers_without_starting_over(self):
         import json
@@ -138,7 +149,7 @@ class WorkflowTests(unittest.TestCase):
         with agent.connection() as db, db:
             db.execute('INSERT INTO perfume_drafts VALUES (?, ?, 0, ?)',
                        (101, json.dumps({'address':'Тестовая 3', 'phone':'+77000000000',
-                                         'model':'tom ford leather'}), time.time()))
+                                         'model':'Elf Bar 600', 'flavor':'манго'}), time.time()))
         reply = self.message(1, 'Подтверждаю')
         self.assertIn('Всё верно?', reply)
         self.assertEqual(self.rows('perfume_outbox'), [])
@@ -155,7 +166,7 @@ class WorkflowTests(unittest.TestCase):
         reply = self.message(2, 'Можно оплатить переводом?', action='question', question_topic='payment')
         self.assertIn('только наличными', reply)
         self.assertIn('не принимаются', reply)
-        self.assertNotIn('Для заказа парфюма пришлите', reply)
+        self.assertNotIn('Напишите, какую одноразку', reply)
         self.assertEqual(agent.draft_for(101), before)
         self.assertEqual(self.rows('perfume_outbox'), [])
         self.message(3, 'Подтверждаю')
@@ -172,7 +183,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.rows('perfume_drafts'), [])
 
     def test_delivery_question_preserves_partial_draft(self):
-        self.message(1, 'Хочу Chanel', action='order', model='Chanel')
+        self.message(1, 'Хочу Elf Bar 600', action='order', model='Elf Bar 600')
         before = agent.draft_for(101)
         reply = self.message(2, 'Во сколько доставка?', action='question', question_topic='delivery')
         self.assertIn('16:00 и 20:00', reply)

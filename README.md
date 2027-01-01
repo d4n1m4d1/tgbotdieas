@@ -1,24 +1,24 @@
-# Telegram perfume sales assistant
+# Telegram одноразки sales assistant
 
 A Telethon assistant for a personal Telegram account. Incoming text DMs are
 classified by Gemini; order handling and forwarding are controlled by Python.
 
 ## Customer flow
 
-- Identifies itself as an automated perfume sales consultant.
-- Collects delivery address, phone number and perfume name across messages. A named perfume already identifies the fragrance; separate scent preferences are optional.
+- Identifies itself as an automated одноразки sales consultant.
+- Collects delivery address, phone number, disposable model/name and flavor (вкус) across messages. Both модель and вкус are required.
 - Reads the sender's actual Telegram username; uses their Telegram ID/contact link if absent.
-- Availability, selection, catalog and price questions receive https://t.me/parfum_on_raspiv.
+- Availability, selection, catalog and price questions receive https://t.me/TempleSmok/8.
 - Answers customer questions without restarting the order checklist or losing saved details. Payment alternatives always receive the cash-only policy. Delivery-time questions receive the usual schedule. Pickup and delivery fees require seller clarification. Order-status answers use the actual forwarding queue state.
 - Payment and delivery notices appear in the confirmation summary or when answering the relevant question. Other replies stay brief and conversational; greetings and thanks do not repeat the order summary or use a Gemini API call.
   The seller must agree on the exact time; availability and prices are never invented.
 - Shows a full summary and names Nikolay (permanent Telegram ID 7478448003) as the recipient of the order details.
 - Queues an order only after the customer explicitly confirms that summary.
 - /cancel clears an unsubmitted draft. Cancellation of submitted orders requires the seller.
-- Drafts expire after 24 hours. Catalog questions preserve an existing draft. Older drafts stuck on a redundant scent question recover on confirmation without losing saved address/phone details.
-- This assistant handles perfume only.
+- Drafts expire after 24 hours. Catalog questions preserve an existing draft. Older drafts without awaiting_confirmation recover on confirmation without losing saved address/phone details.
+- This assistant handles одноразки only.
 
-Confirmed order notifications include address, phone, model, scent, Telegram
+Confirmed order notifications include address, phone, model, flavor (вкус), Telegram
 username/ID and cash/delivery terms. A durable SQLite outbox retries failed sends
 with Telegram's persisted random_id to reduce duplicates after restarts. The seller,
 bots, groups, outgoing messages and Telegram's login service chat are excluded
