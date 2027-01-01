@@ -9,6 +9,7 @@ classified by Gemini; order handling and forwarding are controlled by Python.
 - Collects delivery address, phone number and perfume name across messages. A named perfume already identifies the fragrance; separate scent preferences are optional.
 - Reads the sender's actual Telegram username; uses their Telegram ID/contact link if absent.
 - Availability, selection, catalog and price questions receive https://t.me/parfum_on_raspiv.
+- Answers customer questions without restarting the order checklist or losing saved details. Payment alternatives always receive the cash-only policy. Delivery-time questions receive the usual schedule. Pickup and delivery fees require seller clarification. Order-status answers use the actual forwarding queue state.
 - Every reply states cash-only payment and deliveries usually at 16:00 and 20:00.
   The seller must agree on the exact time; availability and prices are never invented.
 - Shows a full summary and names @Nikolay_Vasilenk0 as the recipient of the order details.

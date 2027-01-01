@@ -149,6 +149,68 @@ class WorkflowTests(unittest.TestCase):
         reply = self.message(1, '+77777777', action='order', phone='+77777777')
         self.assertIn('10–15 цифр', reply)
 
+    def test_payment_question_preserves_ready_draft(self):
+        self.full_order()
+        before = agent.draft_for(101)
+        reply = self.message(2, 'Можно оплатить переводом?', action='question', question_topic='payment')
+        self.assertIn('только наличными', reply)
+        self.assertIn('не принимаются', reply)
+        self.assertNotIn('Для заказа парфюма пришлите', reply)
+        self.assertEqual(agent.draft_for(101), before)
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        self.message(3, 'Подтверждаю')
+        self.assertEqual(len(self.rows('perfume_outbox')), 1)
+
+    def test_payment_rules_override_model_answer(self):
+        reply = self.message(1, 'А картой можно?', action='question', answer='Да, картой можно.')
+        self.assertIn('только наличными', reply)
+        self.assertNotIn('Да, картой', reply)
+
+    def test_kaspi_question_works_without_model_topic(self):
+        reply = self.message(1, 'Каспи?', action='other')
+        self.assertIn('только наличными', reply)
+        self.assertEqual(self.rows('perfume_drafts'), [])
+
+    def test_delivery_question_preserves_partial_draft(self):
+        self.message(1, 'Хочу Chanel', action='order', model='Chanel')
+        before = agent.draft_for(101)
+        reply = self.message(2, 'Во сколько доставка?', action='question', question_topic='delivery')
+        self.assertIn('16:00 и 20:00', reply)
+        self.assertEqual(agent.draft_for(101), before)
+
+    def test_pickup_and_delivery_fee_are_not_invented(self):
+        for i, topic in enumerate(('pickup', 'delivery_fee'), 1):
+            reply = self.message(i, 'Уточните условия', action='question', question_topic=topic)
+            self.assertIn('уточнить у продавца', reply)
+
+    def test_status_uses_real_outbox_state(self):
+        reply = self.message(1, 'Мой заказ отправлен?', action='question', question_topic='order_status')
+        self.assertIn('пока нет', reply)
+        self.full_order(number=2)
+        self.message(3, 'Подтверждаю')
+        reply = self.message(4, 'Мой заказ отправлен?', action='question', question_topic='order_status')
+        self.assertIn('в очереди', reply)
+        with agent.connection() as db, db:
+            db.execute('UPDATE perfume_outbox SET sent=1')
+        reply = self.message(5, 'Мой заказ отправлен?', action='question', question_topic='order_status')
+        self.assertIn('передана продавцу', reply)
+
+    def test_unknown_question_does_not_restart_collection(self):
+        self.full_order()
+        reply = self.message(2, 'Где можно забрать?', action='question',
+                             answer='Самовывоз и адрес точки нужно уточнить у продавца.')
+        self.assertIn('Самовывоз', reply)
+        self.assertNotIn('Проверьте заказ', reply)
+        self.assertTrue(agent.draft_for(101))
+
+    def test_mixed_question_keeps_new_address(self):
+        self.full_order()
+        reply = self.message(2, 'Адрес Тестовая 2, картой можно?', action='question',
+                             question_topic='payment', address='Тестовая 2')
+        self.assertIn('только наличными', reply)
+        self.assertIn('Тестовая 2', reply)
+        self.assertEqual(agent.draft_for(101)['address'], 'Тестовая 2')
+
     def test_retry_keeps_telegram_deduplication_id(self):
         self.full_order()
         self.message(2, 'Подтверждаю')
