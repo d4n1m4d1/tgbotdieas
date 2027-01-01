@@ -1,9 +1,68 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 
 import agent
+
+CATALOG_POST_TEXT = """Temple Shop
+➖➖➖➖➖
+ELFBAR 23000
+Цена 14000 тг
+
+Вкусы:
+❄️Весенняя мята
+➖➖➖➖➖
+Waka solo 2500
+Цена 5000
+Вкусы:
+🍒Вишня
+➖➖➖➖➖
+Waka 10 Pro(с экраном)
+Цена 13000 Tг
+
+Вкусы:
+🍓Клубника Арбуз
+➖➖➖➖➖
+Waka 20000
+Цена 15000 Tг
+
+Вкусы:
+🍉 Арбуз
+➖➖➖➖➖
+Waka 25000 CREATOR
+Цена 13000 тг
+Вкусы:
+➖➖➖➖➖
+Картриджи на Waka Creator
+Цена 8000 тг
+Вкусы:
+🍸Газировка
+➖➖➖➖➖
+Waka 8000 slim
+Цена 11000 Тг
+Вкусы:
+🥤Кола
+➖➖➖➖➖
+Waka 38000 EXTRA
+Цена 17000 тг
+Вкусы:
+🍈Медовая дыня+ваниль микс
+➖➖➖➖➖
+Waka 41000
+Цена 17000 тг
+Вкусы:
+Ожидаем
+➖➖➖➖➖
+ЖИДКОСТИ
+
+💨SKALA 50мг
+Цена 5000 тг
+
+Вкусы:
+🍬Барбарис со льдом
+"""
 
 
 class WorkflowTests(unittest.TestCase):
@@ -11,29 +70,31 @@ class WorkflowTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         agent.DB_DIR = Path(self.tmp.name)
         agent.DB_PATH = str(agent.DB_DIR / 'test.db')
+        agent._catalog_prices = {}
+        agent._catalog_prices_at = 0.0
         agent.init_db()
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def message(self, number, text, username='customer', chat=101, **fields):
-        return agent.process_message(chat, number, text, username, agent.Extraction(**fields))
+    def message(self, number, text, username='customer', chat=101, prices=None, **fields):
+        return agent.process_message(chat, number, text, username, agent.Extraction(**fields), prices)
 
     def rows(self, table):
         with agent.connection() as db:
             return db.execute(f'SELECT * FROM {table}').fetchall()
 
-    def full_order(self, number=1, username='customer', chat=101):
-        return self.message(number, 'Хочу одноразку', username, chat,
+    def full_order(self, number=1, username='customer', chat=101, prices=None):
+        return self.message(number, 'Хочу одноразку', username, chat, prices=prices,
                             action='order', address='Тестовая улица, 1', phone='+7 700 000 00 00',
-                            model='Elf Bar 600', flavor='манго')
+                            model='ELFBAR 23000', flavor='манго')
 
     def test_catalog_no_order(self):
         reply = self.message(1, 'Что есть в наличии?', action='catalog')
         self.assertIn('https://t.me/TempleSmok/8', reply)
         self.assertNotIn('наличными', reply)
         self.assertNotIn('16:00', reply)
-        self.assertNotIn('20:00', reply)
+        self.assertNotIn('21:00', reply)
         self.assertEqual(self.rows('perfume_outbox'), [])
         self.assertEqual(self.rows('perfume_drafts'), [])
 
@@ -51,17 +112,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.rows('perfume_outbox'), [])
 
     def test_confirmation_queues_once(self):
-        self.full_order()
-        reply = self.message(2, 'Подтверждаю!')
+        prices = agent.parse_catalog_prices(CATALOG_POST_TEXT)
+        self.full_order(prices=prices)
+        reply = self.message(2, 'Подтверждаю!', prices=prices)
         self.assertIn('очередь', reply)
-        self.message(2, 'Подтверждаю!')
-        self.message(3, 'Да')
+        self.message(2, 'Подтверждаю!', prices=prices)
+        self.message(3, 'Да', prices=prices)
         rows = self.rows('perfume_outbox')
         self.assertEqual(len(rows), 1)
-        self.assertIn('Elf Bar 600', rows[0][3])
-        self.assertIn('Тестовая улица', rows[0][3])
-        self.assertIn('@customer', rows[0][3])
-        self.assertIn('16:00 и 20:00', rows[0][3])
+        self.assertIn('Модель : ELFBAR 23000', rows[0][3])
+        self.assertIn('Адрес : Тестовая улица, 1', rows[0][3])
+        self.assertIn('Клиент : @customer', rows[0][3])
+        self.assertIn('Вкус : манго', rows[0][3])
+        self.assertTrue(rows[0][3].endswith('\n\n14000'))
         self.assertEqual(self.rows('perfume_drafts'), [])
 
     def test_no_username_uses_real_id(self):
@@ -135,7 +198,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.rows('perfume_outbox'), [])
         self.message(5, 'Подтверждаю')
         self.assertEqual(len(self.rows('perfume_outbox')), 1)
-        self.assertIn('Вкус: манго', self.rows('perfume_outbox')[0][3])
+        self.assertIn('Вкус : манго', self.rows('perfume_outbox')[0][3])
 
     def test_model_and_flavor_are_requested_together(self):
         reply = self.message(1, 'Заказ', action='order',
@@ -186,14 +249,20 @@ class WorkflowTests(unittest.TestCase):
         self.message(1, 'Хочу Elf Bar 600', action='order', model='Elf Bar 600')
         before = agent.draft_for(101)
         reply = self.message(2, 'Во сколько доставка?', action='question', question_topic='delivery')
-        self.assertIn('16:00 и 20:00', reply)
+        self.assertEqual(reply, 'Дневная выезжает в 16:00\nВечерняя выезжает в 21:00\n\n'
+                                + agent.OPERATOR_NOTE)
         self.assertNotIn('наличными', reply)
         self.assertEqual(agent.draft_for(101), before)
 
-    def test_pickup_and_delivery_fee_are_not_invented(self):
-        for i, topic in enumerate(('pickup', 'delivery_fee'), 1):
-            reply = self.message(i, 'Уточните условия', action='question', question_topic=topic)
-            self.assertIn('уточнить у продавца', reply)
+    def test_pickup_is_delivery_only_and_fee_asks_manager(self):
+        reply = self.message(1, 'Можно самовывоз?', action='question', question_topic='pickup')
+        self.assertIn('только на доставку', reply)
+        self.assertFalse(agent.pending_operator(101))
+        self.assertEqual(self.rows('perfume_drafts'), [])
+        reply = self.message(2, 'Сколько стоит доставка?', action='question', question_topic='delivery_fee')
+        self.assertIn('уточнить у менеджера', reply)
+        self.assertIn('нужно ли вызвать оператора?', reply)
+        self.assertTrue(agent.pending_operator(101))
 
     def test_status_uses_real_outbox_state(self):
         reply = self.message(1, 'Мой заказ отправлен?', action='question', question_topic='order_status')
@@ -210,7 +279,7 @@ class WorkflowTests(unittest.TestCase):
     def test_unknown_question_does_not_restart_collection(self):
         self.full_order()
         reply = self.message(2, 'Где можно забрать?', action='question',
-                             answer='Самовывоз и адрес точки нужно уточнить у продавца.')
+                             answer='Самовывоз недоступен — работаем только на доставку.')
         self.assertIn('Самовывоз', reply)
         self.assertNotIn('Проверьте заказ', reply)
         self.assertTrue(agent.draft_for(101))
@@ -336,7 +405,7 @@ class WorkflowTests(unittest.TestCase):
                      needs_operator=True, operator_reason=issue)
         agent.init_db()
         reply = self.message(2, 'Да')
-        self.assertIn('Николаю', reply)
+        self.assertIn('оператору', reply)
         self.message(2, 'Да')
         rows = self.rows('perfume_outbox')
         self.assertEqual(len(rows), 1)
@@ -357,7 +426,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_neutral_payment_question_does_not_escalate(self):
         reply = self.message(1, 'Картой можно?', action='question', question_topic='payment')
-        self.assertNotIn('вызвать оператора', reply)
+        self.assertNotIn('нужно ли вызвать оператора?', reply)
         self.assertFalse(agent.pending_operator(101))
 
     def test_operator_yes_is_not_order_confirmation(self):
@@ -430,7 +499,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(asyncio.run(agent.deliver_one(send, 'seller')))
         agent.resume_client(self.rows('client_pauses')[0][0])
         asyncio.run(agent.deliver_one(send, 'seller'))
-        self.assertIn('Новый подтверждённый заказ', requests[1].message)
+        self.assertIn('Клиент : @customer', requests[1].message)
 
     def test_bot_card_is_queued_and_not_sent_twice(self):
         self.handoff()
@@ -540,11 +609,13 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn('продолжил работу с клиентом 101', manager.replies[0])
         asyncio.run(scenario())
 
-    def test_group_route_disclosed_in_customer_summary(self):
+    def test_customer_summary_does_not_disclose_order_group(self):
         from unittest.mock import patch
         with patch.object(agent, 'ORDER_DESTINATION', '-5001096471'):
             summary = self.full_order()
-        self.assertIn('в группу «Бешпармак и кумыс»', summary)
+        self.assertIn('Передам данные оператору', summary)
+        self.assertNotIn('Бешпармак', summary)
+        self.assertNotIn('группу', summary)
 
     def test_order_group_and_operator_routing_are_separate(self):
         self.full_order()
@@ -580,6 +651,149 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(sent_requests), 2)
         with agent.connection() as db:
             self.assertEqual(db.execute('SELECT sent FROM perfume_outbox').fetchone()[0], 1)
+
+    def test_parse_catalog_prices_from_telegram_post(self):
+        prices = agent.parse_catalog_prices(CATALOG_POST_TEXT)
+        self.assertEqual(len(prices), 10)
+        self.assertEqual(prices['ELFBAR 23000'], '14000')
+        self.assertEqual(prices['Waka 10 Pro(с экраном)'], '13000')
+        self.assertEqual(prices['Waka 20000'], '15000')
+        self.assertEqual(prices['💨SKALA 50мг'], '5000')
+
+    def test_refresh_prices_uses_telethon_post_and_stays_current(self):
+        class Tg:
+            def __init__(self, text):
+                self.text = text
+                self.calls = []
+
+            async def get_messages(self, peer, ids=None):
+                self.calls.append((peer, ids))
+                return SimpleNamespace(message=self.text)
+
+        tg = Tg(CATALOG_POST_TEXT)
+        prices = asyncio.run(agent.refresh_prices(tg, force=True))
+        self.assertEqual(tg.calls, [(agent.CATALOG_PEER, agent.CATALOG_POST)])
+        self.assertEqual(prices['Waka 20000'], '15000')
+        asyncio.run(agent.refresh_prices(tg))
+        self.assertEqual(len(tg.calls), 1)
+        agent._catalog_prices_at = 0
+        tg.text = CATALOG_POST_TEXT.replace('Цена 15000 Tг', 'Цена 16000 Tг')
+        prices = asyncio.run(agent.refresh_prices(tg))
+        self.assertEqual(prices['Waka 20000'], '16000')
+        self.assertEqual(len(tg.calls), 2)
+
+    def test_refresh_prices_failure_keeps_last_known_prices(self):
+        agent._catalog_prices = agent.parse_catalog_prices(CATALOG_POST_TEXT)
+        agent._catalog_prices_at = 0
+
+        class BrokenTg:
+            async def get_messages(self, peer, ids=None):
+                raise ConnectionError('synthetic Telegram failure')
+
+        prices = asyncio.run(agent.refresh_prices(BrokenTg(), force=True))
+        self.assertEqual(prices['Waka 20000'], '15000')
+
+    def test_price_matching_handles_shorthand_and_transliteration(self):
+        prices = agent.parse_catalog_prices(CATALOG_POST_TEXT)
+        self.assertEqual(agent.price_for('вака 20к', prices), '15000')
+        self.assertEqual(agent.price_for('вака 10к', prices), '13000')
+        self.assertEqual(agent.price_for('ELFBAR 23000', prices), '14000')
+        self.assertEqual(agent.price_for('Waka 8000 slim', prices), '11000')
+        self.assertEqual(agent.price_for('skala 50 мг', prices), '5000')
+        self.assertIsNone(agent.price_for('неизвестная модель', prices))
+
+    def test_confirmed_order_uses_exact_group_format_and_catalog_price(self):
+        prices = agent.parse_catalog_prices(CATALOG_POST_TEXT)
+        self.message(1, 'Заказ', prices=prices, action='order',
+                     address='сыганак 13', phone='87754484800',
+                     model='вака 20к', flavor='манго')
+        self.message(2, 'Подтверждаю', prices=prices)
+        payload = self.rows('perfume_outbox')[0][3]
+        self.assertEqual(payload, '\n'.join([
+            'Клиент : @customer',
+            'Адрес : сыганак 13',
+            'Номер : 87754484800',
+            'Модель : вака 20к',
+            'Вкус : манго',
+            '',
+            '15000',
+        ]))
+
+    def test_unlisted_model_omits_price(self):
+        self.message(1, 'Заказ', prices={}, action='order',
+                     address='сыганак 13', phone='87754484800',
+                     model='неизвестка', flavor='манго')
+        self.message(2, 'Подтверждаю', prices={})
+        payload = self.rows('perfume_outbox')[0][3]
+        self.assertIn('Модель : неизвестка', payload)
+        self.assertNotIn('\n\n', payload)
+
+    def test_delivery_preference_detection(self):
+        for text in ('Можно доставить ровно в 18:00?', 'Доставка к 18:00',
+                     'Привезите побыстрее', 'Срочно нужна доставка',
+                     'Доставьте до 16:00', 'Можно после 21:00?'):
+            self.assertTrue(agent.delivery_preference(text), text)
+        for text in ('Во сколько доставка?', 'Дневная выезжает в 16:00?',
+                     'Адрес сыганак 13', 'Какой вкус?'):
+            self.assertFalse(agent.delivery_preference(text), text)
+
+    def test_exact_delivery_time_offers_operator_without_sending(self):
+        reply = self.message(1, 'Можно доставить ровно в 18:00?', action='question',
+                             question_topic='delivery')
+        self.assertIn('Дневная выезжает в 16:00', reply)
+        self.assertIn('Вечерняя выезжает в 21:00', reply)
+        self.assertIn('нужно ли вызвать оператора?', reply)
+        self.assertTrue(agent.pending_operator(101))
+        self.assertEqual(self.rows('perfume_outbox'), [])
+
+    def test_faster_delivery_request_offers_operator_and_consent_pauses(self):
+        reply = self.message(1, 'Привезите побыстрее, пожалуйста')
+        self.assertIn('нужно ли вызвать оператора?', reply)
+        self.assertTrue(agent.pending_operator(101))
+        consent = self.message(2, 'Да, вызови оператора')
+        self.assertIn('оператору', consent)
+        row = self.rows('perfume_outbox')[0]
+        self.assertEqual(row[-1], 'operator')
+        self.assertIn('Клиент просит доставку в другое время или быстрее.', row[3])
+        self.assertIn('Привезите побыстрее, пожалуйста', row[3])
+        self.assertTrue(agent.client_state(101)[0])
+
+    def test_greeting_and_questions_include_operator_note(self):
+        greeting = self.message(1, 'Привет')
+        self.assertIn(agent.OPERATOR_NOTE, greeting)
+        answer = self.message(2, 'Когда доставка?', action='question', question_topic='delivery')
+        self.assertTrue(answer.endswith(agent.OPERATOR_NOTE))
+        self.assertFalse(agent.pending_operator(101))
+
+    def test_customer_can_call_operator_directly_at_any_point(self):
+        reply = self.message(1, 'Вызвать оператора')
+        self.assertIn('передам ваш вопрос оператору', reply)
+        self.assertFalse(agent.pending_operator(101))
+        rows = self.rows('perfume_outbox')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][-1], 'operator')
+        self.assertIn('Клиент вызвал оператора.', rows[0][3])
+        self.assertIn('@customer', rows[0][3])
+        self.assertIn('tg://user?id=101', rows[0][3])
+        self.assertTrue(agent.client_state(101)[0])
+
+    def test_direct_operator_call_preserves_draft_and_blocks_confirmation(self):
+        self.full_order()
+        reply = self.message(2, '«Вызвать оператора»')
+        self.assertIn('передам ваш вопрос оператору', reply)
+        self.assertTrue(agent.draft_for(101))
+        self.assertEqual(len(self.rows('perfume_outbox')), 1)
+        self.message(3, 'Да')
+        self.assertEqual(len(self.rows('perfume_outbox')), 1)
+        self.assertEqual(self.rows('perfume_outbox')[0][-1], 'operator')
+
+    def test_mixed_order_details_and_delivery_preference_keeps_draft(self):
+        self.message(1, 'Адрес сыганак 13, +77000000000, вака 20к, манго, доставьте к 18:00',
+                     action='order', address='сыганак 13', phone='+77000000000',
+                     model='вака 20к', flavor='манго')
+        self.assertEqual(agent.draft_for(101), {'address': 'сыганак 13', 'phone': '+77000000000',
+                                                'model': 'вака 20к', 'flavor': 'манго'})
+        self.assertTrue(agent.pending_operator(101))
 
 
 if __name__ == '__main__':

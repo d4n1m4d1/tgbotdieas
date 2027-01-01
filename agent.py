@@ -31,7 +31,8 @@ DB_PATH = str(DB_DIR / DB_FILENAME)
 CATALOG_URL = 'https://t.me/TempleSmok/8'
 ORDER_RECIPIENT = 7478448003
 ORDER_DESTINATION = os.getenv('ORDER_DESTINATION')
-TERMS = 'Оплата только наличными. Доставки обычно в 16:00 и 20:00; точное время согласует продавец.'
+DELIVERY_TIMES = 'Дневная выезжает в 16:00\nВечерняя выезжает в 21:00'
+TERMS = 'Оплата только наличными.\n' + DELIVERY_TIMES
 FIELD_LABELS = {
     'address': 'адрес доставки',
     'phone': 'номер телефона с кодом страны',
@@ -39,7 +40,28 @@ FIELD_LABELS = {
     'flavor': 'вкус',
 }
 REQUIRED_FIELDS = ('address', 'phone', 'model', 'flavor')
-GREETING = 'Здравствуйте! Я помощник магазина одноразок. Какую одноразку и какой вкус ищете?'
+OPERATOR_NOTE = 'Вы можете вызвать оператора в любой момент фразой «Вызвать оператора»'
+GREETING = ('Здравствуйте! Я помощник магазина одноразок. Какую одноразку и какой вкус ищете?\n'
+            + OPERATOR_NOTE)
+DIRECT_OPERATOR_CALLS = {
+    'вызвать оператора', 'вызови оператора', 'вызовите оператора',
+    'позови оператора', 'позовите оператора', 'нужен оператор',
+    'вызвать менеджера', 'вызови менеджера', 'вызовите менеджера', 'нужен менеджер',
+    'call operator', 'operator',
+}
+_catalog_link = re.search(r't\.me/([^/?#]+)/(\d+)', CATALOG_URL)
+CATALOG_PEER = _catalog_link.group(1) if _catalog_link else CATALOG_URL
+CATALOG_POST = int(_catalog_link.group(2)) if _catalog_link else None
+PRICE_REFRESH_INTERVAL = 300
+CYRILLIC_TO_LATIN = str.maketrans({
+    'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'e',
+    'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
+    'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u',
+    'ф': 'f', 'х': 'h', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'shch',
+    'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya',
+})
+_catalog_prices = {}
+_catalog_prices_at = 0.0
 CONFIRMATIONS = {'подтверждаю', 'подтверждаю заказ', 'да', 'да подтверждаю', 'да подтверждаю заказ', 'confirm', 'yes'}
 CANCELLATIONS = {'отмена', 'отменить', 'отменить заказ', '/cancel'}
 CONTROL_BUTTONS = [
@@ -245,7 +267,15 @@ def configure_control_bot(bot, allowed_ids, automation_lock, in_flight, seller_i
 
 
 def normalized(text):
-    return re.sub(r'[\s,.!?…]+', ' ', text.casefold()).strip()
+    return re.sub(r'[\s,.!?…«»"]+', ' ', text.casefold()).strip()
+
+
+def requests_operator(text):
+    return normalized(text) in DIRECT_OPERATOR_CALLS
+
+
+def with_operator_note(reply):
+    return reply + '\n\n' + OPERATOR_NOTE
 
 
 def command(text):
@@ -278,6 +308,25 @@ def refuses_cash(text):
     return bool(re.search(
         r'(?:нет налич(?:ных|ки)|налич(?:ных|ки) нет|(?:не буду|не могу|не хочу|отказываюсь).{0,40}налич|'
         r'налич\w*.{0,25}(?:не подходит|не устраивает|не могу)|только (?:перевод|картой|kaspi|каспи))', text))
+
+
+def delivery_preference(text):
+    """Detect requests for a specific delivery time or faster/urgent delivery."""
+    text = normalized(text)
+    delivery_words = r'(?:достав\w*|привез\w*|привёз\w*|выезд\w*|курьер\w*|принес\w*|отвез\w*|заказ\w*)'
+    urgency = r'(?:пострее|побыстрее|быстрее|срочн\w*|как можно скорее|скорее|немедленн\w*|экспресс\w*)'
+    if re.search(urgency, text) and re.search(delivery_words, text):
+        return True
+    times = re.findall(r'\b(в|к|до|после)\s*(\d{1,2})(?::(\d{2}))?\b', text)
+    for preposition, hour, minute in times:
+        if not 0 <= int(hour) <= 23 or (minute and int(minute) >= 60):
+            continue
+        if (int(hour), minute or '00') not in {(16, '00'), (21, '00')}:
+            return True
+        if preposition in {'к', 'до', 'после'} or re.search(
+                r'\b(?:ровно|точно|нужно|хочу|прошу|доставьте|привездите)\b', text):
+            return True
+    return False
 
 
 def smalltalk_reply(text):
@@ -327,6 +376,98 @@ def details_text(details):
         for name in FIELD_LABELS)
 
 
+def parse_catalog_prices(text):
+    """Read model -> price pairs from the catalog post text."""
+    lines = [line.strip() for line in text.splitlines()]
+    prices = {}
+    for index, line in enumerate(lines):
+        match = re.match(r'^Цена\s*:?\s*(\d[\d\s]*)\b', line, re.I)
+        if not match:
+            continue
+        for previous in reversed(lines[:index]):
+            stripped = re.sub(r'[➖—\-=\s]+', '', previous)
+            if (not stripped or previous.casefold().startswith(('вкусы', 'цена', 'наш канал'))
+                    or previous.startswith('👉')):
+                continue
+            prices[previous.strip()] = re.sub(r'\s+', '', match.group(1))
+            break
+    return prices
+
+
+def prices_stale():
+    return not _catalog_prices or time.time() - _catalog_prices_at > PRICE_REFRESH_INTERVAL
+
+
+async def refresh_prices(tg, force=False):
+    """Read the latest catalog post via Telethon and refresh cached model prices."""
+    global _catalog_prices, _catalog_prices_at
+    if not force and not prices_stale():
+        return _catalog_prices
+    try:
+        message = await tg.get_messages(CATALOG_PEER, ids=CATALOG_POST)
+        prices = parse_catalog_prices(getattr(message, 'message', None) or '')
+    except Exception as exc:
+        print('[Catalog price refresh] ' + type(exc).__name__, flush=True)
+        return _catalog_prices
+    if prices:
+        _catalog_prices = prices
+        _catalog_prices_at = time.time()
+        print(f'[Catalog prices] {len(prices)} models loaded.', flush=True)
+    return _catalog_prices
+
+
+def normalize_name(text):
+    text = text.casefold()
+    # "10к" / "20k" in customer shorthand means 10000 / 20000.
+    text = re.sub(r'(?<=\d)\s*[кk]\b', '000', text)
+    text = text.translate(CYRILLIC_TO_LATIN).replace('w', 'v')
+    return re.sub(r'[^a-z0-9]+', ' ', text).strip()
+
+
+def numbers_compatible(left, right):
+    if not left or not right or len(left) != len(right):
+        return False
+    return all(a == b or a.startswith(b) or b.startswith(a) for a, b in zip(left, right))
+
+
+def price_for(model, prices):
+    if not model or not prices:
+        return None
+    target = normalize_name(model)
+    target_nums = re.findall(r'\d+', target)
+    candidates = []
+    for name, price in prices.items():
+        key = normalize_name(name)
+        key_nums = re.findall(r'\d+', key)
+        if not key or not numbers_compatible(target_nums, key_nums):
+            continue
+        score = len(set(target.split()) & set(key.split()))
+        if target_nums and key_nums == target_nums:
+            score += 3
+        elif target_nums and any(a == b for a, b in zip(target_nums, key_nums)):
+            score += 1
+        if score > 0:
+            candidates.append((score, len(key), price))
+    return max(candidates)[2] if candidates else None
+
+
+def order_payload(details, chat_id, username, prices=None):
+    client = f'@{username}' if username else f'tg://user?id={chat_id}'
+    lines = [
+        f'Клиент : {client}',
+        f'Адрес : {details.get("address") or "не указано"}',
+        f'Номер : {details.get("phone") or "не указано"}',
+        f'Модель : {details.get("model") or "не указано"}',
+        f'Вкус : {details.get("flavor") or "не указано"}',
+    ]
+    price = price_for(details.get('model'), prices if prices is not None else _catalog_prices)
+    if price:
+        lines.extend(['', price])
+    else:
+        print('[Catalog price not found]', flush=True)
+    return '\n'.join(lines)
+
+
 def customer_identity(chat_id, username):
     return f'@{username} (Telegram ID: {chat_id})' if username else f'Без @username; Telegram ID: {chat_id}'
 
@@ -334,12 +475,12 @@ def customer_identity(chat_id, username):
 def summary_reply(details, chat_id, username):
     return ('Всё верно?\n' + details_text(details)
             + '\nTelegram: ' + customer_identity(chat_id, username) + '\n' + TERMS
-            + f'\nЕсли всё правильно, напишите «Подтверждаю» — передам данные {order_destination_label()}.'
+            + '\nЕсли всё правильно, напишите «Подтверждаю». Передам данные оператору.'
             + '\nЕсли нужно что-то изменить, просто напишите. Отмена: /cancel.')
 
 
 def order_destination_label():
-    return 'в группу «Бешпармак и кумыс»' if ORDER_DESTINATION else 'Николаю'
+    return 'оператору'
 
 
 async def resolve_order_destination(tg, seller):
@@ -394,10 +535,11 @@ def answer_question(db, chat_id, text, extraction):
     if topic == 'payment':
         return 'Оплата только наличными. Перевод, карта, Kaspi и QR не принимаются.'
     if topic == 'delivery':
-        return 'Обычно доставляем в 16:00 и 20:00. Точное время согласует продавец.'
-    if topic in {'pickup', 'delivery_fee'}:
-        subject = 'Возможность самовывоза и адрес точки' if topic == 'pickup' else 'Стоимость доставки'
-        return f'{subject} нужно уточнить у продавца Николая.'
+        return DELIVERY_TIMES
+    if topic == 'pickup':
+        return 'Самовывоз недоступен — работаем только на доставку.'
+    if topic == 'delivery_fee':
+        return 'Стоимость доставки нужно уточнить у менеджера.'
     if topic == 'ordering':
         return ('Напишите, какую одноразку хотите (модель и вкус), адрес доставки и номер телефона. '
                 'Соберу заказ, покажу итог и после вашего подтверждения передам продавцу.')
@@ -410,10 +552,10 @@ def answer_question(db, chat_id, text, extraction):
             return status + ' По самой доставке подскажет продавец.'
         return 'Подтверждённой заявки пока нет. Хотите продолжить оформление?'
     answer = (extraction.answer or '').strip()
-    return answer or f'Это лучше уточнить у продавца Николая.'
+    return answer or 'Это лучше уточнить у менеджера.'
 
 
-def process_message(chat_id, message_id, text, username, extraction):
+def process_message(chat_id, message_id, text, username, extraction, prices=None):
     """Atomically save reply, draft update and confirmed order before network calls."""
     with connection() as db, db:
         db.execute('BEGIN IMMEDIATE')
@@ -428,9 +570,12 @@ def process_message(chat_id, message_id, text, username, extraction):
         action = command(text)
         offer = db.execute('SELECT issue, customer_message FROM operator_offers WHERE chat_id=? AND created_at>?',
                            (chat_id, time.time() - 86400)).fetchone()
-        operator_choice = operator_answer(text) if offer else None
-        offer_needed = (extraction.needs_operator or refuses_cash(text)
-                        or extraction.question_topic in {'pickup', 'delivery_fee'})
+        if requests_operator(text) and not offer:
+            issue = (extraction.operator_reason or '').strip() or 'Клиент вызвал оператора.'
+            offer = (issue, text[:1600])
+        operator_choice = True if requests_operator(text) else (operator_answer(text) if offer else None)
+        offer_needed = (extraction.needs_operator or refuses_cash(text) or delivery_preference(text)
+                        or extraction.question_topic == 'delivery_fee')
         if operator_choice is True:
             payload = ('Нужен оператор\n'
                        f'Клиент: {customer_identity(chat_id, username)}\n'
@@ -447,7 +592,7 @@ def process_message(chat_id, message_id, text, username, extraction):
                        (chat_id, username, offer[0], offer[1], time.time()))
             # A later casual "да" must not accidentally confirm a pre-handoff order.
             db.execute('UPDATE perfume_drafts SET awaiting_confirmation=0 WHERE chat_id=?', (chat_id,))
-            reply = ('Хорошо, передам ваш вопрос Николаю вместе с Telegram-контактом. '
+            reply = ('Хорошо, передам ваш вопрос оператору вместе с Telegram-контактом. '
                      'Пока он разбирается, я больше не буду отвечать в этом чате.')
         elif operator_choice is False:
             db.execute('DELETE FROM operator_offers WHERE chat_id=?', (chat_id,))
@@ -459,11 +604,7 @@ def process_message(chat_id, message_id, text, username, extraction):
                      'Активного черновика нет. Если заказ уже передан, отмену нужно согласовать с продавцом.')
         elif action == 'confirm':
             if awaiting and all(details.get(name) for name in REQUIRED_FIELDS):
-                payload = ('Новый подтверждённый заказ одноразок\n'
-                           f'Клиент: {customer_identity(chat_id, username)}\n'
-                           f'Связь: tg://user?id={chat_id}\n'
-                           + details_text(details) + '\n' + TERMS + '\n'
-                           'Наличие, цену и точное время доставки нужно согласовать с клиентом.')
+                payload = order_payload(details, chat_id, username, prices)
                 db.execute('''INSERT OR IGNORE INTO perfume_outbox
                     (chat_id, confirmation_id, payload, random_id) VALUES (?, ?, ?, ?)''',
                            (chat_id, message_id, payload, secrets.randbits(63)))
@@ -479,25 +620,40 @@ def process_message(chat_id, message_id, text, username, extraction):
                 missing = [FIELD_LABELS[name] for name in REQUIRED_FIELDS if not details.get(name)]
                 reply = request_details(missing)
         elif offer_needed:
+            patch = clean_patch(extraction)
+            if patch:
+                # Mixed "order details + custom delivery request" must not lose the details.
+                details.update(patch)
+                missing = [FIELD_LABELS[name] for name in REQUIRED_FIELDS if not details.get(name)]
+                awaiting = not missing
+                db.execute('''INSERT INTO perfume_drafts (chat_id, details, awaiting_confirmation, updated_at)
+                    VALUES (?, ?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET
+                    details=excluded.details, awaiting_confirmation=excluded.awaiting_confirmation,
+                    updated_at=excluded.updated_at''',
+                           (chat_id, json.dumps(details, ensure_ascii=False), int(awaiting), time.time()))
             reply = (answer_question(db, chat_id, text, extraction)
                      if extraction.action == 'question' or faq_topic(text) != 'other'
                      else 'Понимаю, этот вопрос лучше решить с продавцом.')
-            issue = ((extraction.operator_reason or '').strip()
-                     or ('Клиент не может или не хочет оплачивать наличными.' if refuses_cash(text)
-                         else 'Клиенту нужна помощь продавца по вопросу: ' + text[:600]))
+            if refuses_cash(text):
+                issue = 'Клиент не может или не хочет оплачивать наличными.'
+            elif delivery_preference(text):
+                issue = 'Клиент просит доставку в другое время или быстрее.'
+            else:
+                issue = 'Клиенту нужна помощь продавца по вопросу: ' + text[:600]
+            issue = (extraction.operator_reason or '').strip() or issue
             db.execute('''INSERT INTO operator_offers VALUES (?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET issue=excluded.issue,
                 customer_message=excluded.customer_message, created_at=excluded.created_at''',
                        (chat_id, issue, text[:1600], time.time()))
             reply += (f'\nнужно ли вызвать оператора? Если да, передам ваш вопрос '
-                      f'и Telegram-контакт Николаю. Ответьте «Да» или «Нет».')
+                      f'и Telegram-контакт оператору. Ответьте «Да» или «Нет».')
         elif extraction.action == 'catalog':
             reply = f'Вот актуальный ассортимент:\n{CATALOG_URL}'
         elif smalltalk_reply(text):
             reply = smalltalk_reply(text)
         elif (extraction.action == 'question' or faq_topic(text) != 'other') and not clean_patch(extraction):
             # Questions must neither erase details nor restart the collection checklist.
-            reply = answer_question(db, chat_id, text, extraction)
+            reply = with_operator_note(answer_question(db, chat_id, text, extraction))
         else:
             patch = clean_patch(extraction)
             if details or patch or extraction.action == 'order':
@@ -519,7 +675,7 @@ def process_message(chat_id, message_id, text, username, extraction):
                 reply = GREETING
             if extraction.question_topic != 'other' or faq_topic(text) != 'other':
                 # Keep explicitly supplied details in mixed "address + question" messages.
-                reply = answer_question(db, chat_id, text, extraction) + '\n\n' + reply
+                reply = with_operator_note(answer_question(db, chat_id, text, extraction)) + '\n\n' + reply
         db.execute('INSERT INTO parsed_logs (chat_id, message_id, message, parsed_json) VALUES (?, ?, ?, ?)',
                    (chat_id, message_id, text,
                     json.dumps({'extraction': extraction.model_dump(), 'reply': reply}, ensure_ascii=False)))
@@ -547,17 +703,23 @@ async def extract_message(ai, text, draft):
                 'question without canned introductions or an order checklist. Mention payment ONLY if asked '
                 'about payment, and delivery times ONLY if asked about delivery times. Never append payment '
                 'or delivery boilerplate to unrelated answers. Use ONLY these verified shop facts: payment is cash only (no transfers, '
-                'cards, Kaspi or QR); delivery is usually at 16:00 and 20:00, exact time/date agreed by seller; '
+                'cards, Kaspi or QR); delivery runs are "Дневная выезжает в 16:00" and '
+                '"Вечерняя выезжает в 21:00"; pickup is not available, delivery only; '
                 f'catalog is {CATALOG_URL}; orders go to the configured seller group after customer confirmation; '
                 'required order fields are address, phone, disposable model/name and flavor (вкус). '
+                'For pickup questions, state that only delivery is available. '
                 'You may explain the order process but never invent delivery fees, location, pickup, stock, '
-                'prices, authenticity guarantees, return policies or other shop facts. If the facts do not '
-                'answer a question, say the seller needs to clarify it. Never promise to contact the seller '
+                'prices, authenticity guarantees, return policies or other shop facts. Python reads catalog '
+                'prices via Telegram and adds the price to confirmed orders; never quote a price in replies. '
+                'If the facts do not answer a question, say the seller needs to clarify it. Never promise to contact the seller '
                 'or claim an order was sent. For known topics leave answer null: Python supplies the answer. '
                 'Set needs_operator=true for unresolved disputes, refusal/inability to pay cash, '
-                'complaints, a request for a human, or needs outside the known shop policies. '
+                'complaints, a request for a human, custom delivery time requests (e.g. exactly 18:00, '
+                'before/after a specific hour) or faster/urgent delivery, or needs outside the known shop policies. '
                 'A first neutral question such as "Can I pay by card?" is not itself a refusal: '
                 'answer the policy without escalating unless they insist or refuse. When escalation '
+                'Customers can call the operator at any moment with the exact phrase "Вызвать оператора"; '
+                'Python handles that phrase directly. When escalation '
                 'is needed, operator_reason must briefly and accurately describe the customer problem '
                 'in Russian (e.g. "Нет наличных, просит оплатить переводом"). Do not invent reasons '
                 'or personal details. Python asks consent before notifying the operator; never claim '
@@ -589,7 +751,7 @@ async def deliver_one(tg, recipient, operator_recipient=None):
         # Persist Telegram's deduplication ID across retries and process restarts.
         await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
             peer=operator_recipient if kind == 'operator' and operator_recipient is not None else recipient,
-            message=f'{"Оператор" if kind == "operator" else "Заказ"} #{order_id}\n{payload}',
+            message=payload,
             random_id=random_id, no_webpage=True)), timeout=30)
         with connection() as db, db:
             db.execute('UPDATE perfume_outbox SET sent=1 WHERE id=?', (order_id,))
@@ -672,6 +834,7 @@ async def outbox_worker(tg, recipient, automation_lock, control_token=None, sell
                         operator_recipient=None):
     while True:
         try:
+            await refresh_prices(tg)
             async with automation_lock:
                 worked = await deliver_one(tg, recipient, operator_recipient)
             if control_token:
@@ -713,6 +876,7 @@ async def main():
             raise SystemExit('Order recipient must be a Telegram user account.')
         operator_recipient = await tg.get_input_entity(seller)
         recipient = await resolve_order_destination(tg, seller)
+        await refresh_prices(tg, force=True)
         control_token = os.getenv('CONTROL_BOT_TOKEN')
         if control_token:
             control_admin_ids = {owner.id, seller.id}
@@ -753,6 +917,7 @@ async def main():
                     reply = previous[1]
                 else:
                     if (command(event.raw_text) or smalltalk_reply(event.raw_text)
+                            or requests_operator(event.raw_text)
                             or (pending_operator(event.chat_id) and operator_answer(event.raw_text) is not None)):
                         extraction = Extraction()
                     else:
@@ -764,12 +929,13 @@ async def main():
                             return
                         finally:
                             in_flight.discard(task)
+                prices = await refresh_prices(tg)
                 async with automation_lock:
                     if automation_state() != starting_state or client_state(event.chat_id) != starting_client_state:
                         return
                     if not previous:
                         reply = process_message(event.chat_id, event.id, event.raw_text,
-                                                getattr(sender, 'username', None), extraction)
+                                                getattr(sender, 'username', None), extraction, prices)
                         print('[Logged] Disposable inquiry saved.', flush=True)
                     await event.reply(reply, parse_mode=None, link_preview=False)
                     with connection() as db, db:
@@ -781,7 +947,7 @@ async def main():
         worker = asyncio.create_task(outbox_worker(tg, recipient, automation_lock, control_token, seller.id,
                                                    control_admin_ids, operator_recipient))
         print('[Order destination] ' + order_destination_label(), flush=True)
-        print(f'Disposable sales agent running with {GEMINI_MODEL}; cash only; delivery usually 16:00 and 20:00.', flush=True)
+        print(f'Disposable sales agent running with {GEMINI_MODEL}; cash only; delivery 16:00 and 21:00.', flush=True)
         await tg.run_until_disconnected()
     finally:
         if control_bot:

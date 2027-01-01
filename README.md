@@ -9,18 +9,41 @@ classified by Gemini; order handling and forwarding are controlled by Python.
 - Collects delivery address, phone number, disposable model/name and flavor (вкус) across messages. Both модель and вкус are required.
 - Reads the sender's actual Telegram username; uses their Telegram ID/contact link if absent.
 - Availability, selection, catalog and price questions receive https://t.me/TempleSmok/8.
-- Answers customer questions without restarting the order checklist or losing saved details. Payment alternatives always receive the cash-only policy. Delivery-time questions receive the usual schedule. Pickup and delivery fees require seller clarification. Order-status answers use the actual forwarding queue state.
+- Confirmed orders are forwarded in this exact form (price from the catalog post; omitted if the model is not listed):
+
+```
+Клиент : @username
+Адрес : сыганак 13
+Номер : 877544848…
+Модель : вака 10к
+Вкус : манго
+
+15000
+```
+
+- Answers customer questions without restarting the order checklist or losing saved details. Payment alternatives always receive the cash-only policy. Delivery-time questions receive the two scheduled runs:
+
+```
+Дневная выезжает в 16:00
+Вечерняя выезжает в 21:00
+```
+
+Pickup questions state that only delivery is available; delivery fees require manager clarification. Order-status answers use the actual forwarding queue state.
 - Payment and delivery notices appear in the confirmation summary or when answering the relevant question. Other replies stay brief and conversational; greetings and thanks do not repeat the order summary or use a Gemini API call.
-  The seller must agree on the exact time; availability and prices are never invented.
-- Shows a full summary and names Nikolay (permanent Telegram ID 7478448003) as the recipient of the order details.
+  The manager must agree on the exact time; availability and prices are never invented.
+- Shows a full summary saying the data will be passed to the operator; confirmed orders are routed to the manager/operator (Telegram ID 7478448003) or the configured order group.
 - Queues an order only after the customer explicitly confirms that summary.
-- /cancel clears an unsubmitted draft. Cancellation of submitted orders requires the seller.
+- /cancel clears an unsubmitted draft. Cancellation of submitted orders requires the manager.
 - Drafts expire after 24 hours. Catalog questions preserve an existing draft. Older drafts without awaiting_confirmation recover on confirmation without losing saved address/phone details.
 - This assistant handles одноразки only.
 
-Confirmed order notifications include address, phone, model, flavor (вкус), Telegram
-username/ID and cash/delivery terms. A durable SQLite outbox retries failed sends
-with Telegram's persisted random_id to reduce duplicates after restarts. The seller,
+Prices are read from post 8 of https://t.me/TempleSmok/8 via Telethon at startup and
+refreshed every 5 minutes (and before processing messages when stale), so price edits
+in the channel are picked up automatically. Model matching handles Russian/Latin
+spelling and shorthand such as «вака 20к»; no price is invented for unknown models.
+When the customer has no username, the Клиент line contains their `tg://user?id=...`
+contact link. A durable SQLite outbox retries failed sends
+with Telegram's persisted random_id to reduce duplicates after restarts. The manager,
 bots, groups, outgoing messages and Telegram's login service chat are excluded
 from customer handling. Logs contain status/error types rather than customer details.
 Raw messages, drafts and order details are stored in SQLite on the attached volume.
@@ -66,7 +89,7 @@ account plan and resource usage.
 ## Manual takeover
 
 Set CONTROL_BOT_TOKEN as a private Railway variable for @nikolaystop_bot.
-The bot accepts private commands from the personal account owner, Nikolay (permanent Telegram ID 7478448003) and @temple_manager, resolved to Telegram user IDs at startup. Open the bot and send /start.
+The bot accepts private commands from the personal account owner, the manager/operator (Telegram ID 7478448003) and @temple_manager, resolved to Telegram user IDs at startup. Open the bot and send /start.
 The Остановить button replies exactly «остановил»; Продолжить replies
 «продолжил работу». /stop, /resume and /status are also available.
 
@@ -79,22 +102,26 @@ signed in so a human can respond normally.
 
 ## Operator handoff
 
-Unresolved requests, complaints and refusal/inability to pay cash trigger an offer:
-«нужно ли вызвать оператора?». A first neutral payment-method question only gets
-the cash-only policy. The prompt explains that the question and Telegram contact
-will be sent to Nikolay (permanent Telegram ID 7478448003). Only an affirmative response queues the notice;
+Unresolved requests, complaints, refusal/inability to pay cash, and special delivery
+requests (an exact time such as 18:00, a specific deadline, or faster/urgent delivery)
+trigger an offer: «нужно ли вызвать оператора?». A first neutral payment-method or
+delivery-schedule question only gets the standard policy/schedule. The prompt explains that the question and Telegram contact
+will be sent to the operator (Telegram ID 7478448003). Only an affirmative response queues the notice;
 «Нет» declines it. Offers persist for 24 hours and do not erase the customer's draft.
 The notice includes a short problem summary, the original triggering message and
 the actual customer username/Telegram contact link. Handoffs use the same durable
 retry queue and pause switch, but are stored separately from orders by message kind.
-No completed order or address/phone is required to request an operator.
+No completed order or address/phone is required to request an operator. The greeting and
+question answers also include the note «Вы можете вызвать оператора в любой момент
+фразой "Вызвать оператора"». Sending that phrase (or an equivalent direct call) at any
+point immediately queues the operator notice and pauses that chat without a consent prompt.
 
 ## Individual customer takeover
 
 New customer consent to an operator handoff atomically pauses that customer chat.
-The final acknowledgement is the last automated customer reply until Nikolay
+The final acknowledgement is the last automated customer reply until the operator
 resumes the specific chat. Drafts remain saved, regular order forwarding for that
-customer is held, and the operator notice can still reach Nikolay. Other customer
+customer is held, and the operator notice can still reach the operator. Other customer
 chats continue normally. The global Resume button never clears individual pauses.
 
 @nikolaystop_bot sends each authorized administrator a separate Russian message for each handoff, with
@@ -103,13 +130,13 @@ The message has a «Продолжить для этого клиента» butt
 received during the individual pause are not replayed. Old cards cannot resume a
 newer pause for the same customer. Individual pauses survive process restarts.
 
-Nikolay must have pressed Start in @nikolaystop_bot so Telegram permits the bot to
+The operator must have pressed Start in @nikolaystop_bot so Telegram permits the bot to
 send him cards. Failed card notifications remain queued for retry; /start or /status
 also lists active paused chats. Bot notification errors log types rather than tokens.
 
 ## Missing-card recovery
 
-The authorized admins are the personal account owner, Nikolay (permanent Telegram ID 7478448003) and
+The authorized admins are the personal account owner, the operator (Telegram ID 7478448003) and
 @temple_manager. Every authorized admin can see and resume all paused customer
 chats through /start, /status, /paused or the «Клиенты на паузе» button.
 The fallback command /resume_client TELEGRAM_ID resumes a customer without needing
@@ -119,6 +146,6 @@ Existing active pauses automatically receive delivery records for newly added ad
 Each admin must press Start in the control bot before Telegram permits direct
 notifications to that account. Telegram errors are logged as safe reason codes.
 
-## Nikolay account
+## Manager account
 
-Orders use ORDER_DESTINATION=-5001096471 (Бешпармак и кумыс). Operator notices remain directed to Nikolay. DB_FILENAME=parsed_logs_nikolay.db isolates the new account's conversations. CONTROL_ADMIN_IDS preserves additional administrators as comma-separated numeric IDs. TG_SESSION must belong to Nikolay and must remain secret.
+Orders use ORDER_DESTINATION=-5001096471 (Бешпармак и кумыс). Operator notices remain directed to the operator. DB_FILENAME=parsed_logs_nikolay.db isolates the new account's conversations. CONTROL_ADMIN_IDS preserves additional administrators as comma-separated numeric IDs. TG_SESSION must belong to the operator and must remain secret.
