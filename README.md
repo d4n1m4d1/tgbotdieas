@@ -6,7 +6,7 @@ classified by Gemini; order handling and forwarding are controlled by Python.
 ## Customer flow
 
 - Identifies itself as an automated perfume sales consultant.
-- Collects delivery address, phone number, perfume name/model and scent across messages.
+- Collects delivery address, phone number and perfume name across messages. A named perfume already identifies the fragrance; separate scent preferences are optional.
 - Reads the sender's actual Telegram username; uses their Telegram ID/contact link if absent.
 - Availability, selection, catalog and price questions receive https://t.me/parfum_on_raspiv.
 - Every reply states cash-only payment and deliveries usually at 16:00 and 20:00.
@@ -14,7 +14,7 @@ classified by Gemini; order handling and forwarding are controlled by Python.
 - Shows a full summary and names @Nikolay_Vasilenk0 as the recipient of the order details.
 - Queues an order only after the customer explicitly confirms that summary.
 - /cancel clears an unsubmitted draft. Cancellation of submitted orders requires the seller.
-- Drafts expire after 24 hours. Catalog questions preserve an existing draft.
+- Drafts expire after 24 hours. Catalog questions preserve an existing draft. Older drafts stuck on a redundant scent question recover on confirmation without losing saved address/phone details.
 - This assistant handles perfume only.
 
 Confirmed order notifications include address, phone, model, scent, Telegram

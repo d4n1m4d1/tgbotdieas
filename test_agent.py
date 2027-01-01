@@ -120,6 +120,35 @@ class WorkflowTests(unittest.TestCase):
         agent.init_db()
         self.assertEqual(len(self.rows('parsed_logs')), 1)
 
+    def test_named_perfume_does_not_require_scent_twice(self):
+        self.message(1, 'Можно tom ford leather', action='order', model='tom ford leather')
+        self.message(2, 'Тестовая 3, +77777777, leather tom ford', action='order',
+                     address='Тестовая 3', phone='+77777777', model='leather tom ford')
+        reply = self.message(3, '+77000000000, leather tom ford', action='order',
+                             phone='+77000000000', model='leather tom ford')
+        self.assertIn('Проверьте заказ', reply)
+        self.assertIn('как в выбранной модели', reply)
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        self.message(4, 'Подтверждаю')
+        self.assertEqual(len(self.rows('perfume_outbox')), 1)
+
+    def test_old_stuck_draft_recovers_without_starting_over(self):
+        import json
+        import time
+        with agent.connection() as db, db:
+            db.execute('INSERT INTO perfume_drafts VALUES (?, ?, 0, ?)',
+                       (101, json.dumps({'address':'Тестовая 3', 'phone':'+77000000000',
+                                         'model':'tom ford leather'}), time.time()))
+        reply = self.message(1, 'Подтверждаю')
+        self.assertIn('Проверьте заказ', reply)
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        self.message(2, 'Подтверждаю')
+        self.assertEqual(len(self.rows('perfume_outbox')), 1)
+
+    def test_short_phone_has_specific_error(self):
+        reply = self.message(1, '+77777777', action='order', phone='+77777777')
+        self.assertIn('10–15 цифр', reply)
+
     def test_retry_keeps_telegram_deduplication_id(self):
         self.full_order()
         self.message(2, 'Подтверждаю')

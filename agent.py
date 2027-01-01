@@ -30,6 +30,7 @@ FIELD_LABELS = {
     'model': 'название / модель парфюма',
     'scent': 'желаемый запах / аромат',
 }
+REQUIRED_FIELDS = ('address', 'phone', 'model')
 CONFIRMATIONS = {'подтверждаю', 'подтверждаю заказ', 'да', 'да подтверждаю', 'да подтверждаю заказ', 'confirm', 'yes'}
 CANCELLATIONS = {'отмена', 'отменить', 'отменить заказ', '/cancel'}
 
@@ -114,11 +115,20 @@ def clean_patch(extraction):
 
 
 def details_text(details):
-    return '\n'.join(f'{FIELD_LABELS[name].capitalize()}: {details[name]}' for name in FIELD_LABELS)
+    return '\n'.join(
+        f'{FIELD_LABELS[name].capitalize()}: {details.get(name) or "как в выбранной модели; отдельно не уточнён"}'
+        for name in FIELD_LABELS)
 
 
 def customer_identity(chat_id, username):
     return f'@{username} (Telegram ID: {chat_id})' if username else f'Без @username; Telegram ID: {chat_id}'
+
+
+def summary_reply(details, chat_id, username):
+    return ('Проверьте заказ парфюма:\n' + details_text(details)
+            + '\nTelegram: ' + customer_identity(chat_id, username) + '\n' + TERMS
+            + f'\nПосле подтверждения эти данные передадим @{ORDER_RECIPIENT} для оформления.'
+            + '\nОтветьте «Подтверждаю» или пришлите исправления. Отмена: /cancel.')
 
 
 def process_message(chat_id, message_id, text, username, extraction):
@@ -140,7 +150,7 @@ def process_message(chat_id, message_id, text, username, extraction):
                      'Активного черновика нет. Для отмены уже переданного заказа свяжитесь с продавцом. ')
             reply += TERMS
         elif action == 'confirm':
-            if awaiting and all(details.get(name) for name in FIELD_LABELS):
+            if awaiting and all(details.get(name) for name in REQUIRED_FIELDS):
                 payload = ('Новый подтверждённый заказ парфюма\n'
                            f'Клиент: {customer_identity(chat_id, username)}\n'
                            f'Связь: tg://user?id={chat_id}\n'
@@ -152,16 +162,21 @@ def process_message(chat_id, message_id, text, username, extraction):
                 db.execute('DELETE FROM perfume_drafts WHERE chat_id=?', (chat_id,))
                 reply = (f'Заявка принята и поставлена в очередь на отправку @{ORDER_RECIPIENT}. '
                          'Продавец уточнит наличие, цену и доставку. ' + TERMS)
+            elif all(details.get(name) for name in REQUIRED_FIELDS):
+                # Recover drafts saved by the old version that required scent twice.
+                db.execute('UPDATE perfume_drafts SET awaiting_confirmation=1, updated_at=? WHERE chat_id=?',
+                           (time.time(), chat_id))
+                reply = summary_reply(details, chat_id, username)
             else:
-                reply = ('Сначала соберём и проверим заказ: пришлите адрес доставки, номер телефона, '
-                         'название / модель парфюма и желаемый запах. ' + TERMS)
+                missing = [FIELD_LABELS[name] for name in REQUIRED_FIELDS if not details.get(name)]
+                reply = 'Для завершения заказа пришлите: ' + ', '.join(missing) + '.\n' + TERMS
         elif extraction.action == 'catalog':
             reply = f'Актуальный ассортимент: {CATALOG_URL}\n{TERMS}'
         else:
             patch = clean_patch(extraction)
             if details or patch or extraction.action == 'order':
                 details.update(patch)
-                missing = [FIELD_LABELS[name] for name in FIELD_LABELS if not details.get(name)]
+                missing = [FIELD_LABELS[name] for name in REQUIRED_FIELDS if not details.get(name)]
                 awaiting = not missing
                 db.execute('''INSERT INTO perfume_drafts (chat_id, details, awaiting_confirmation, updated_at)
                     VALUES (?, ?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET
@@ -170,14 +185,14 @@ def process_message(chat_id, message_id, text, username, extraction):
                            (chat_id, json.dumps(details, ensure_ascii=False), int(awaiting), time.time()))
                 if missing:
                     reply = 'Для заказа парфюма пришлите: ' + ', '.join(missing) + '.\n' + TERMS
+                    if extraction.phone and 'phone' not in patch:
+                        reply = 'Номер телефона должен содержать 10–15 цифр, включая код страны.\n' + reply
                 else:
-                    reply = ('Проверьте заказ парфюма:\n' + details_text(details)
-                             + '\nTelegram: ' + customer_identity(chat_id, username) + '\n' + TERMS
-                             + f'\nПосле подтверждения эти данные передадим @{ORDER_RECIPIENT} для оформления.'
-                             + '\nОтветьте «Подтверждаю» или пришлите исправления. Отмена: /cancel.')
+                    reply = summary_reply(details, chat_id, username)
             else:
                 reply = ('Здравствуйте! Я автоматический продавец-консультант по парфюму. '
-                         'Для заказа нужны адрес доставки, номер телефона, название / модель и желаемый запах. '
+                         'Для заказа нужны адрес доставки, номер телефона и название парфюма / аромата. '
+                         'Пожелания к запаху можно добавить отдельно. '
                          'Ваш Telegram username определю автоматически; если его нет, передам Telegram ID.\n'
                          f'Ассортимент: {CATALOG_URL}\n{TERMS}\n'
                          'Наличие и цену уточнит продавец; я не подтверждаю бронь или доставку.')
@@ -202,7 +217,11 @@ async def extract_message(ai, text, draft):
                 'CURRENT customer_message. Use current_draft only to understand short follow-up answers. '
                 'Never infer missing values, turn a question into an order, copy old fields, or extract '
                 'an @username from message text. Null means no new value. Scent means a perfume scent, '
-                'not a vape flavor. For non-perfume purchase requests return other and all fields null.'
+                'not a vape flavor. A perfume name already identifies the requested fragrance: '
+                'model may contain the full customer-provided perfume name such as Tom Ford Leather. '
+                'Separate scent preferences are optional; do not require the customer to repeat the perfume name. '
+                'Do not change Leather to Ombre Leather or Tuscan Leather unless the customer specifies it. '
+                'For non-perfume purchase requests return other and all fields null.'
             ), response_mime_type='application/json', response_schema=Extraction)), timeout=60)
     return Extraction.model_validate_json(result.text)
 
@@ -216,9 +235,9 @@ async def deliver_one(tg, recipient):
     order_id, payload, random_id, attempts = row
     try:
         # Persist Telegram's deduplication ID across retries and process restarts.
-        await tg(functions.messages.SendMessageRequest(
+        await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
             peer=recipient, message=f'Заказ #{order_id}\n{payload}',
-            random_id=random_id, no_webpage=True))
+            random_id=random_id, no_webpage=True)), timeout=30)
         with connection() as db, db:
             db.execute('UPDATE perfume_outbox SET sent=1 WHERE id=?', (order_id,))
         print(f'[Order forwarded] #{order_id}', flush=True)
