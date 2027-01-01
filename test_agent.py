@@ -723,7 +723,9 @@ class WorkflowTests(unittest.TestCase):
         asyncio.run(agent.deliver_one(transport, 'order-group', 'operator-account'))
         asyncio.run(agent.deliver_one(transport, 'order-group', 'operator-account'))
         self.assertEqual(requests[0].peer, 'order-group')
-        self.assertEqual(requests[1].peer, 'operator-account')
+        self.assertEqual(requests[1].peer, 'order-group')
+        self.assertEqual(requests[2].peer, 'operator-account')
+        self.assertEqual(requests[1].message, requests[2].message)
 
     def test_retry_keeps_telegram_deduplication_id(self):
         self.full_order()

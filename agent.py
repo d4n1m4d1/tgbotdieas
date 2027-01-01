@@ -130,6 +130,9 @@ def init_db():
             UNIQUE(chat_id, confirmation_id))''')
         if 'kind' not in {row[1] for row in db.execute('PRAGMA table_info(perfume_outbox)')}:
             db.execute("ALTER TABLE perfume_outbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'order'")
+        db.execute('''CREATE TABLE IF NOT EXISTS operator_group_delivery (
+            outbox_id INTEGER PRIMARY KEY, random_id INTEGER NOT NULL UNIQUE,
+            sent INTEGER NOT NULL DEFAULT 0)''')
         db.execute('''CREATE TABLE IF NOT EXISTS operator_offers (
             chat_id INTEGER PRIMARY KEY, issue TEXT NOT NULL,
             customer_message TEXT NOT NULL, created_at REAL NOT NULL)''')
@@ -1038,6 +1041,18 @@ async def deliver_one(tg, recipient, operator_recipient=None):
         return False
     order_id, payload, random_id, attempts, kind = row
     try:
+        if kind == 'operator' and operator_recipient is not None and operator_recipient != recipient:
+            with connection() as db, db:
+                db.execute('INSERT OR IGNORE INTO operator_group_delivery (outbox_id, random_id) VALUES (?, ?)',
+                           (order_id, secrets.randbits(63)))
+                group_id, group_sent = db.execute(
+                    'SELECT random_id, sent FROM operator_group_delivery WHERE outbox_id=?',
+                    (order_id,)).fetchone()
+            if not group_sent:
+                await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
+                    peer=recipient, message=payload, random_id=group_id, no_webpage=True)), timeout=30)
+                with connection() as db, db:
+                    db.execute('UPDATE operator_group_delivery SET sent=1 WHERE outbox_id=?', (order_id,))
         # Persist Telegram's deduplication ID across retries and process restarts.
         await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
             peer=operator_recipient if kind == 'operator' and operator_recipient is not None else recipient,
