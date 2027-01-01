@@ -6,10 +6,10 @@ classified by Gemini; order handling and forwarding are controlled by Python.
 ## Customer flow
 
 - Identifies itself as an automated одноразки sales consultant.
-- Collects delivery address, phone number, disposable model/name and flavor (вкус) across messages. Both модель and вкус are required.
+- Collects delivery address, phone number, disposable model/name, flavor (вкус) and delivery slot across messages. Модель, вкус and delivery choice are required; asks «Дневная (16:00) или Вечерняя (21:00)?».
 - Reads the sender's actual Telegram username; uses their Telegram ID/contact link if absent.
 - Availability, selection, catalog and price questions receive https://t.me/TempleSmok/8.
-- Confirmed orders are forwarded in this exact form (price from the catalog post; omitted if the model is not listed):
+- Confirmed orders are forwarded in this exact form (catalog price + 1000 for delivery; omitted if the model is not listed):
 
 ```
 Клиент : @username
@@ -17,9 +17,12 @@ classified by Gemini; order handling and forwarding are controlled by Python.
 Номер : 877544848…
 Модель : вака 10к
 Вкус : манго
+Доставка : Вечерняя (21:00)
 
-15000
+16000
 ```
+
+- The +1000 delivery surcharge and the total price (catalog price + 1000) are shown in the confirmation summary; the surcharge is also shown during detail collection and in delivery-fee answers.
 
 - Answers customer questions without restarting the order checklist or losing saved details. Payment alternatives always receive the cash-only policy. Delivery-time questions receive the two scheduled runs:
 
@@ -28,7 +31,7 @@ classified by Gemini; order handling and forwarding are controlled by Python.
 Вечерняя выезжает в 21:00
 ```
 
-Pickup questions state that only delivery is available; delivery fees require manager clarification. Order-status answers use the actual forwarding queue state.
+Pickup questions state that only delivery is available; delivery costs +1000 on top of the item price. Order-status answers use the actual forwarding queue state.
 - Payment and delivery notices appear in the confirmation summary or when answering the relevant question. Other replies stay brief and conversational; greetings and thanks do not repeat the order summary or use a Gemini API call.
   The manager must agree on the exact time; availability and prices are never invented.
 - Shows a full summary saying the data will be passed to the operator; confirmed orders are routed to the manager/operator (Telegram ID 7478448003) or the configured order group.
@@ -41,6 +44,9 @@ Prices are read from post 8 of https://t.me/TempleSmok/8 via Telethon at startup
 refreshed every 5 minutes (and before processing messages when stale), so price edits
 in the channel are picked up automatically. Model matching handles Russian/Latin
 spelling and shorthand such as «вака 20к»; no price is invented for unknown models.
+When deterministic matching fails, Gemini picks the nearest catalog model (cached per
+draft and catalog revision). The forwarded final price and the customer's summary total
+are the catalog price plus 1000 for delivery.
 When the customer has no username, the Клиент line contains their `tg://user?id=...`
 contact link. A durable SQLite outbox retries failed sends
 with Telegram's persisted random_id to reduce duplicates after restarts. The manager,
@@ -104,7 +110,7 @@ signed in so a human can respond normally.
 
 Unresolved requests, complaints, refusal/inability to pay cash, and special delivery
 requests (an exact time such as 18:00, a specific deadline, or faster/urgent delivery)
-trigger an offer: «нужно ли вызвать оператора?». A first neutral payment-method or
+trigger an offer: «Вызвать оператора? «Да» или «Нет».». A first neutral payment-method or
 delivery-schedule question only gets the standard policy/schedule. The prompt explains that the question and Telegram contact
 will be sent to the operator (Telegram ID 7478448003). Only an affirmative response queues the notice;
 «Нет» declines it. Offers persist for 24 hours and do not erase the customer's draft.
