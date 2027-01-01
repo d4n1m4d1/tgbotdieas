@@ -29,7 +29,7 @@ if Path(DB_FILENAME).name != DB_FILENAME:
     raise SystemExit('DB_FILENAME must be a filename, not a path.')
 DB_PATH = str(DB_DIR / DB_FILENAME)
 CATALOG_URL = 'https://t.me/parfum_on_raspiv'
-ORDER_RECIPIENT = 'Nikolay_Vasilenk0'
+ORDER_RECIPIENT = 7478448003
 ORDER_DESTINATION = os.getenv('ORDER_DESTINATION')
 TERMS = 'Оплата только наличными. Доставки обычно в 16:00 и 20:00; точное время согласует продавец.'
 FIELD_LABELS = {
@@ -338,7 +338,7 @@ def summary_reply(details, chat_id, username):
 
 
 def order_destination_label():
-    return 'в группу «Бешпармак и кумыс»' if ORDER_DESTINATION else f'@{ORDER_RECIPIENT}'
+    return 'в группу «Бешпармак и кумыс»' if ORDER_DESTINATION else 'Николаю'
 
 
 async def resolve_order_destination(tg, seller):
@@ -392,7 +392,7 @@ def answer_question(db, chat_id, text, extraction):
         return 'Обычно доставляем в 16:00 и 20:00. Точное время согласует продавец.'
     if topic in {'pickup', 'delivery_fee'}:
         subject = 'Возможность самовывоза и адрес точки' if topic == 'pickup' else 'Стоимость доставки'
-        return f'{subject} нужно уточнить у продавца @{ORDER_RECIPIENT}.'
+        return f'{subject} нужно уточнить у продавца Николая.'
     if topic == 'ordering':
         return ('Напишите, какой парфюм хотите, адрес доставки и номер телефона. '
                 'Соберу заказ, покажу итог и после вашего подтверждения передам продавцу.')
@@ -405,7 +405,7 @@ def answer_question(db, chat_id, text, extraction):
             return status + ' По самой доставке подскажет продавец.'
         return 'Подтверждённой заявки пока нет. Хотите продолжить оформление?'
     answer = (extraction.answer or '').strip()
-    return answer or f'Это лучше уточнить у продавца @{ORDER_RECIPIENT}.'
+    return answer or f'Это лучше уточнить у продавца Николая.'
 
 
 def process_message(chat_id, message_id, text, username, extraction):
@@ -485,7 +485,7 @@ def process_message(chat_id, message_id, text, username, extraction):
                 customer_message=excluded.customer_message, created_at=excluded.created_at''',
                        (chat_id, issue, text[:1600], time.time()))
             reply += (f'\nнужно ли вызвать оператора? Если да, передам ваш вопрос '
-                      f'и Telegram-контакт @{ORDER_RECIPIENT}. Ответьте «Да» или «Нет».')
+                      f'и Telegram-контакт Николаю. Ответьте «Да» или «Нет».')
         elif extraction.action == 'catalog':
             reply = f'Вот актуальный ассортимент:\n{CATALOG_URL}'
         elif smalltalk_reply(text):
@@ -543,7 +543,7 @@ async def extract_message(ai, text, draft):
                 'about payment, and delivery times ONLY if asked about delivery times. Never append payment '
                 'or delivery boilerplate to unrelated answers. Use ONLY these verified shop facts: payment is cash only (no transfers, '
                 'cards, Kaspi or QR); delivery is usually at 16:00 and 20:00, exact time/date agreed by seller; '
-                f'catalog is {CATALOG_URL}; orders go to @{ORDER_RECIPIENT} after customer confirmation; '
+                f'catalog is {CATALOG_URL}; orders go to the configured seller group after customer confirmation; '
                 'required order fields are address, phone, perfume name; scent preferences are optional. '
                 'You may explain the order process but never invent delivery fees, location, pickup, stock, '
                 'prices, authenticity guarantees, return policies or other shop facts. If the facts do not '
@@ -703,14 +703,14 @@ async def main():
                 raise SystemExit('Telegram session expired; generate a new TG_SESSION locally.')
         else:
             await tg.start()
-        seller = await tg.get_entity(ORDER_RECIPIENT)
+        owner = await tg.get_me()
+        seller = owner if owner.id == ORDER_RECIPIENT else await tg.get_entity(ORDER_RECIPIENT)
         if getattr(seller, 'bot', False) or not hasattr(seller, 'first_name'):
             raise SystemExit('Order recipient must be a Telegram user account.')
         operator_recipient = await tg.get_input_entity(seller)
         recipient = await resolve_order_destination(tg, seller)
         control_token = os.getenv('CONTROL_BOT_TOKEN')
         if control_token:
-            owner = await tg.get_me()
             control_admin_ids = {owner.id, seller.id}
             control_admin_ids.update(int(value.strip()) for value in os.getenv('CONTROL_ADMIN_IDS', '').split(',')
                                      if value.strip().isdigit())

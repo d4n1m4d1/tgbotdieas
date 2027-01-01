@@ -12,7 +12,7 @@ classified by Gemini; order handling and forwarding are controlled by Python.
 - Answers customer questions without restarting the order checklist or losing saved details. Payment alternatives always receive the cash-only policy. Delivery-time questions receive the usual schedule. Pickup and delivery fees require seller clarification. Order-status answers use the actual forwarding queue state.
 - Payment and delivery notices appear in the confirmation summary or when answering the relevant question. Other replies stay brief and conversational; greetings and thanks do not repeat the order summary or use a Gemini API call.
   The seller must agree on the exact time; availability and prices are never invented.
-- Shows a full summary and names @Nikolay_Vasilenk0 as the recipient of the order details.
+- Shows a full summary and names Nikolay (permanent Telegram ID 7478448003) as the recipient of the order details.
 - Queues an order only after the customer explicitly confirms that summary.
 - /cancel clears an unsubmitted draft. Cancellation of submitted orders requires the seller.
 - Drafts expire after 24 hours. Catalog questions preserve an existing draft. Older drafts stuck on a redundant scent question recover on confirmation without losing saved address/phone details.
@@ -66,7 +66,7 @@ account plan and resource usage.
 ## Manual takeover
 
 Set CONTROL_BOT_TOKEN as a private Railway variable for @nikolaystop_bot.
-The bot accepts private commands from the personal account owner, @Nikolay_Vasilenk0 and @temple_manager, resolved to Telegram user IDs at startup. Open the bot and send /start.
+The bot accepts private commands from the personal account owner, Nikolay (permanent Telegram ID 7478448003) and @temple_manager, resolved to Telegram user IDs at startup. Open the bot and send /start.
 The Остановить button replies exactly «остановил»; Продолжить replies
 «продолжил работу». /stop, /resume and /status are also available.
 
@@ -82,7 +82,7 @@ signed in so a human can respond normally.
 Unresolved requests, complaints and refusal/inability to pay cash trigger an offer:
 «нужно ли вызвать оператора?». A first neutral payment-method question only gets
 the cash-only policy. The prompt explains that the question and Telegram contact
-will be sent to @Nikolay_Vasilenk0. Only an affirmative response queues the notice;
+will be sent to Nikolay (permanent Telegram ID 7478448003). Only an affirmative response queues the notice;
 «Нет» declines it. Offers persist for 24 hours and do not erase the customer's draft.
 The notice includes a short problem summary, the original triggering message and
 the actual customer username/Telegram contact link. Handoffs use the same durable
@@ -109,7 +109,7 @@ also lists active paused chats. Bot notification errors log types rather than to
 
 ## Missing-card recovery
 
-The authorized admins are the personal account owner, @Nikolay_Vasilenk0 and
+The authorized admins are the personal account owner, Nikolay (permanent Telegram ID 7478448003) and
 @temple_manager. Every authorized admin can see and resume all paused customer
 chats through /start, /status, /paused or the «Клиенты на паузе» button.
 The fallback command /resume_client TELEGRAM_ID resumes a customer without needing

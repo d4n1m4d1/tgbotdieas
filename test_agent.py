@@ -47,7 +47,7 @@ class WorkflowTests(unittest.TestCase):
         reply = self.message(3, 'Цветочный', action='order', scent='цветочный')
         self.assertIn('Всё верно?', reply)
         self.assertIn('@customer', reply)
-        self.assertIn('@Nikolay_Vasilenk0', reply)
+        self.assertIn(agent.order_destination_label(), reply)
         self.assertEqual(self.rows('perfume_outbox'), [])
 
     def test_confirmation_queues_once(self):
