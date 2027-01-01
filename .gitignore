@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+*.session*
+*.db*
+*.sqlite*
+__pycache__/
+.venv/
+venv/
+get_session.py
+railway-secrets.env
