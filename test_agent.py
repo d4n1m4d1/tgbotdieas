@@ -309,6 +309,69 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse(agent.automation_state()[0])
         asyncio.run(scenario())
 
+    def test_cash_refusal_offers_operator_without_sending(self):
+        reply = self.message(1, 'У меня нет наличных, можно переводом?', action='question',
+                             question_topic='payment', needs_operator=True,
+                             operator_reason='Нет наличных, просит перевод.')
+        self.assertIn('нужно ли вызвать оператора?', reply)
+        self.assertIn('Telegram-контакт', reply)
+        self.assertTrue(agent.pending_operator(101))
+        self.assertEqual(self.rows('perfume_outbox'), [])
+
+    def test_operator_yes_sends_problem_and_contact_once(self):
+        issue = 'Нет наличных, просит перевод.'
+        original = 'У меня нет наличных, можно переводом?'
+        self.message(1, original, action='question', question_topic='payment',
+                     needs_operator=True, operator_reason=issue)
+        agent.init_db()
+        reply = self.message(2, 'Да')
+        self.assertIn('Николаю', reply)
+        self.message(2, 'Да')
+        rows = self.rows('perfume_outbox')
+        self.assertEqual(len(rows), 1)
+        self.assertIn('Проблема клиента: ' + issue, rows[0][3])
+        self.assertIn('Сообщение клиента: ' + original, rows[0][3])
+        self.assertIn('@customer', rows[0][3])
+        self.assertIn('tg://user?id=101', rows[0][3])
+        self.assertEqual(rows[0][-1], 'operator')
+        self.assertFalse(agent.pending_operator(101))
+
+    def test_operator_no_does_not_notify(self):
+        self.message(1, 'Не могу платить наличными')
+        self.assertTrue(agent.pending_operator(101))
+        reply = self.message(2, 'Нет, спасибо')
+        self.assertIn('без оператора', reply)
+        self.assertFalse(agent.pending_operator(101))
+        self.assertEqual(self.rows('perfume_outbox'), [])
+
+    def test_neutral_payment_question_does_not_escalate(self):
+        reply = self.message(1, 'Картой можно?', action='question', question_topic='payment')
+        self.assertNotIn('вызвать оператора', reply)
+        self.assertFalse(agent.pending_operator(101))
+
+    def test_operator_yes_is_not_order_confirmation(self):
+        self.full_order()
+        before = agent.draft_for(101)
+        self.message(2, 'Наличных нет')
+        self.message(3, 'Да, вызови оператора')
+        self.assertEqual(agent.draft_for(101), before)
+        with agent.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM perfume_outbox WHERE kind='order'").fetchone()[0], 0)
+        reply = self.message(4, 'Заказ уже передан?', action='question', question_topic='order_status')
+        self.assertIn('пока нет', reply)
+
+    def test_operator_consent_is_isolated_by_customer(self):
+        self.message(1, 'Наличных нет')
+        self.message(1, 'Да', chat=202)
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        self.assertTrue(agent.pending_operator(101))
+
+    def test_other_edge_case_includes_customer_problem(self):
+        self.message(1, 'Хочу забрать сам', action='question', question_topic='pickup',
+                     needs_operator=True, operator_reason='Клиент просит самовывоз, нужен адрес точки.')
+        self.message(2, 'Нужен оператор')
+        self.assertIn('самовывоз', self.rows('perfume_outbox')[0][3])
+
     def test_retry_keeps_telegram_deduplication_id(self):
         self.full_order()
         self.message(2, 'Подтверждаю')

@@ -40,6 +40,8 @@ class Extraction(BaseModel):
     action: Literal['catalog', 'order', 'question', 'other'] = 'other'
     question_topic: Literal['payment', 'delivery', 'pickup', 'delivery_fee', 'ordering', 'order_status', 'other'] = 'other'
     answer: str | None = Field(default=None, max_length=1200)
+    needs_operator: bool = False
+    operator_reason: str | None = Field(default=None, max_length=800)
     address: str | None = Field(default=None, max_length=600)
     phone: str | None = Field(default=None, max_length=80)
     model: str | None = Field(default=None, max_length=200)
@@ -73,6 +75,11 @@ def init_db():
             attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(chat_id, confirmation_id))''')
+        if 'kind' not in {row[1] for row in db.execute('PRAGMA table_info(perfume_outbox)')}:
+            db.execute("ALTER TABLE perfume_outbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'order'")
+        db.execute('''CREATE TABLE IF NOT EXISTS operator_offers (
+            chat_id INTEGER PRIMARY KEY, issue TEXT NOT NULL,
+            customer_message TEXT NOT NULL, created_at REAL NOT NULL)''')
         db.execute('''CREATE TABLE IF NOT EXISTS automation_state (
             id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 0,
             revision INTEGER NOT NULL DEFAULT 0, ignore_before REAL NOT NULL DEFAULT 0)''')
@@ -142,6 +149,30 @@ def command(text):
     if normalized(text) in CANCELLATIONS:
         return 'cancel'
     return None
+
+
+def operator_answer(text):
+    text = normalized(text)
+    if text in {'да', 'давай', 'давайте', 'конечно', 'да конечно', 'да пожалуйста',
+                'да вызови', 'да вызови оператора', 'вызови оператора', 'вызовите оператора',
+                'позови оператора', 'да позови оператора', 'нужен оператор', 'да нужен', 'yes'}:
+        return True
+    if text in {'нет', 'не надо', 'не нужно', 'нет спасибо', 'не вызывай', 'не надо оператора', 'no'}:
+        return False
+    return None
+
+
+def pending_operator(chat_id):
+    with connection() as db:
+        return db.execute('SELECT 1 FROM operator_offers WHERE chat_id=? AND created_at>?',
+                          (chat_id, time.time() - 86400)).fetchone() is not None
+
+
+def refuses_cash(text):
+    text = normalized(text)
+    return bool(re.search(
+        r'(?:нет налич(?:ных|ки)|налич(?:ных|ки) нет|(?:не буду|не могу|не хочу|отказываюсь).{0,40}налич|'
+        r'налич\w*.{0,25}(?:не подходит|не устраивает|не могу)|только (?:перевод|картой|kaspi|каспи))', text))
 
 
 def smalltalk_reply(text):
@@ -236,7 +267,7 @@ def answer_question(db, chat_id, text, extraction):
         return ('Напишите, какой парфюм хотите, адрес доставки и номер телефона. '
                 'Соберу заказ, покажу итог и после вашего подтверждения передам продавцу.')
     if topic == 'order_status':
-        row = db.execute('SELECT sent FROM perfume_outbox WHERE chat_id=? ORDER BY id DESC LIMIT 1',
+        row = db.execute("SELECT sent FROM perfume_outbox WHERE chat_id=? AND kind='order' ORDER BY id DESC LIMIT 1",
                          (chat_id,)).fetchone()
         if row:
             status = ('Заявка передана продавцу.' if row[0] else
@@ -260,8 +291,31 @@ def process_message(chat_id, message_id, text, username, extraction):
         details = json.loads(row[0]) if row else {}
         awaiting = bool(row and row[1])
         action = command(text)
-        if action == 'cancel':
+        offer = db.execute('SELECT issue, customer_message FROM operator_offers WHERE chat_id=? AND created_at>?',
+                           (chat_id, time.time() - 86400)).fetchone()
+        operator_choice = operator_answer(text) if offer else None
+        offer_needed = (extraction.needs_operator or refuses_cash(text)
+                        or extraction.question_topic in {'pickup', 'delivery_fee'})
+        if operator_choice is True:
+            payload = ('Нужен оператор\n'
+                       f'Клиент: {customer_identity(chat_id, username)}\n'
+                       f'Связь: tg://user?id={chat_id}\n'
+                       f'Проблема клиента: {offer[0]}\n'
+                       f'Сообщение клиента: {offer[1]}\n'
+                       f'Клиент согласился вызвать оператора: {text[:300]}')
+            db.execute('''INSERT OR IGNORE INTO perfume_outbox
+                (chat_id, confirmation_id, payload, random_id, kind) VALUES (?, ?, ?, ?, 'operator')''',
+                       (chat_id, message_id, payload, secrets.randbits(63)))
+            db.execute('DELETE FROM operator_offers WHERE chat_id=?', (chat_id,))
+            # A later casual "да" must not accidentally confirm a pre-handoff order.
+            db.execute('UPDATE perfume_drafts SET awaiting_confirmation=0 WHERE chat_id=?', (chat_id,))
+            reply = 'Хорошо, передам ваш вопрос Николаю вместе с Telegram-контактом.'
+        elif operator_choice is False:
+            db.execute('DELETE FROM operator_offers WHERE chat_id=?', (chat_id,))
+            reply = 'Хорошо, без оператора. Если захотите продолжить заказ — напишите.'
+        elif action == 'cancel':
             db.execute('DELETE FROM perfume_drafts WHERE chat_id=?', (chat_id,))
+            db.execute('DELETE FROM operator_offers WHERE chat_id=?', (chat_id,))
             reply = ('Хорошо, черновик заказа отменён.' if details else
                      'Активного черновика нет. Если заказ уже передан, отмену нужно согласовать с продавцом.')
         elif action == 'confirm':
@@ -285,6 +339,19 @@ def process_message(chat_id, message_id, text, username, extraction):
             else:
                 missing = [FIELD_LABELS[name] for name in REQUIRED_FIELDS if not details.get(name)]
                 reply = request_details(missing)
+        elif offer_needed:
+            reply = (answer_question(db, chat_id, text, extraction)
+                     if extraction.action == 'question' or faq_topic(text) != 'other'
+                     else 'Понимаю, этот вопрос лучше решить с продавцом.')
+            issue = ((extraction.operator_reason or '').strip()
+                     or ('Клиент не может или не хочет оплачивать наличными.' if refuses_cash(text)
+                         else 'Клиенту нужна помощь продавца по вопросу: ' + text[:600]))
+            db.execute('''INSERT INTO operator_offers VALUES (?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET issue=excluded.issue,
+                customer_message=excluded.customer_message, created_at=excluded.created_at''',
+                       (chat_id, issue, text[:1600], time.time()))
+            reply += (f'\nнужно ли вызвать оператора? Если да, передам ваш вопрос '
+                      f'и Telegram-контакт @{ORDER_RECIPIENT}. Ответьте «Да» или «Нет».')
         elif extraction.action == 'catalog':
             reply = f'Вот актуальный ассортимент:\n{CATALOG_URL}'
         elif smalltalk_reply(text):
@@ -348,6 +415,14 @@ async def extract_message(ai, text, draft):
                 'prices, authenticity guarantees, return policies or other shop facts. If the facts do not '
                 'answer a question, say the seller needs to clarify it. Never promise to contact the seller '
                 'or claim an order was sent. For known topics leave answer null: Python supplies the answer. '
+                'Set needs_operator=true for unresolved disputes, refusal/inability to pay cash, '
+                'complaints, a request for a human, or needs outside the known shop policies. '
+                'A first neutral question such as "Can I pay by card?" is not itself a refusal: '
+                'answer the policy without escalating unless they insist or refuse. When escalation '
+                'is needed, operator_reason must briefly and accurately describe the customer problem '
+                'in Russian (e.g. "Нет наличных, просит оплатить переводом"). Do not invent reasons '
+                'or personal details. Python asks consent before notifying the operator; never claim '
+                'the operator has already been called. '
                 'Extract address, phone, perfume model/name, and scent only if explicitly stated in the '
                 'CURRENT customer_message. Use current_draft only to understand short follow-up answers. '
                 'Never infer missing values, turn a question into an order, copy old fields, or extract '
@@ -365,19 +440,19 @@ async def deliver_one(tg, recipient):
     if automation_state()[0]:
         return False
     with connection() as db:
-        row = db.execute('''SELECT id, payload, random_id, attempts FROM perfume_outbox
+        row = db.execute('''SELECT id, payload, random_id, attempts, kind FROM perfume_outbox
             WHERE sent=0 AND next_attempt<=? ORDER BY id LIMIT 1''', (time.time(),)).fetchone()
     if row is None:
         return False
-    order_id, payload, random_id, attempts = row
+    order_id, payload, random_id, attempts, kind = row
     try:
         # Persist Telegram's deduplication ID across retries and process restarts.
         await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
-            peer=recipient, message=f'Заказ #{order_id}\n{payload}',
+            peer=recipient, message=f'{"Оператор" if kind == "operator" else "Заказ"} #{order_id}\n{payload}',
             random_id=random_id, no_webpage=True)), timeout=30)
         with connection() as db, db:
             db.execute('UPDATE perfume_outbox SET sent=1 WHERE id=?', (order_id,))
-        print(f'[Order forwarded] #{order_id}', flush=True)
+        print(f'[{"Operator notified" if kind == "operator" else "Order forwarded"}] #{order_id}', flush=True)
     except Exception as exc:
         wait_seconds = max(min(3600, 15 * 2 ** min(attempts, 8)), getattr(exc, 'seconds', 0))
         with connection() as db, db:
@@ -455,7 +530,8 @@ async def main():
                 if previous:
                     reply = previous[1]
                 else:
-                    if command(event.raw_text) or smalltalk_reply(event.raw_text):
+                    if (command(event.raw_text) or smalltalk_reply(event.raw_text)
+                            or (pending_operator(event.chat_id) and operator_answer(event.raw_text) is not None)):
                         extraction = Extraction()
                     else:
                         task = asyncio.create_task(extract_message(ai, event.raw_text, draft_for(event.chat_id)))

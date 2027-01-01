@@ -77,3 +77,15 @@ send already in progress completes before stop is acknowledged. Confirmed orders
 remain queued while paused; resume sends them. Customer messages received during
 pause are ignored and not replayed after resume. The personal account remains
 signed in so a human can respond normally.
+
+## Operator handoff
+
+Unresolved requests, complaints and refusal/inability to pay cash trigger an offer:
+«нужно ли вызвать оператора?». A first neutral payment-method question only gets
+the cash-only policy. The prompt explains that the question and Telegram contact
+will be sent to @Nikolay_Vasilenk0. Only an affirmative response queues the notice;
+«Нет» declines it. Offers persist for 24 hours and do not erase the customer's draft.
+The notice includes a short problem summary, the original triggering message and
+the actual customer username/Telegram contact link. Handoffs use the same durable
+retry queue and pause switch, but are stored separately from orders by message kind.
+No completed order or address/phone is required to request an operator.
