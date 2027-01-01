@@ -62,3 +62,18 @@ wait for a new customer message rather than automatically repeating an API call.
 Before committing, verify .env, session and database files are ignored. Never
 publish credentials. Railway's running cost and trial availability depend on the
 account plan and resource usage.
+
+## Manual takeover
+
+Set CONTROL_BOT_TOKEN as a private Railway variable for @nikolaystop_bot.
+The bot accepts private commands only from the personal account owner and the
+resolved @Nikolay_Vasilenk0 Telegram user ID. Open the bot and send /start.
+The Остановить button replies exactly «остановил»; Продолжить replies
+«продолжил работу». /stop, /resume and /status are also available.
+
+Pause persists in the SQLite volume across restarts, cancels in-progress model
+requests, and blocks automatic customer replies and order forwarding. A Telegram
+send already in progress completes before stop is acknowledged. Confirmed orders
+remain queued while paused; resume sends them. Customer messages received during
+pause are ignored and not replayed after resume. The personal account remains
+signed in so a human can respond normally.

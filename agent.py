@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
-from telethon import TelegramClient, events, functions
+from telethon import Button, TelegramClient, events, functions
 from telethon.sessions import StringSession
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -33,6 +33,7 @@ FIELD_LABELS = {
 REQUIRED_FIELDS = ('address', 'phone', 'model')
 CONFIRMATIONS = {'подтверждаю', 'подтверждаю заказ', 'да', 'да подтверждаю', 'да подтверждаю заказ', 'confirm', 'yes'}
 CANCELLATIONS = {'отмена', 'отменить', 'отменить заказ', '/cancel'}
+CONTROL_BUTTONS = [[Button.inline('Остановить', b'pause'), Button.inline('Продолжить', b'resume')]]
 
 
 class Extraction(BaseModel):
@@ -72,6 +73,63 @@ def init_db():
             attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(chat_id, confirmation_id))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS automation_state (
+            id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 0,
+            revision INTEGER NOT NULL DEFAULT 0, ignore_before REAL NOT NULL DEFAULT 0)''')
+        db.execute('INSERT OR IGNORE INTO automation_state (id) VALUES (1)')
+
+
+def automation_state():
+    with connection() as db:
+        paused, revision = db.execute('SELECT paused, revision FROM automation_state WHERE id=1').fetchone()
+    return bool(paused), revision
+
+
+def set_paused(paused):
+    with connection() as db, db:
+        db.execute('''UPDATE automation_state SET paused=?, revision=revision+1,
+            ignore_before=CASE WHEN ?=0 THEN ? ELSE ignore_before END WHERE id=1 AND paused<>?''',
+                   (int(paused), int(paused), time.time(), int(paused)))
+
+
+def accepts_message(message_time):
+    with connection() as db:
+        paused, ignore_before = db.execute('SELECT paused, ignore_before FROM automation_state WHERE id=1').fetchone()
+    return not paused and message_time > ignore_before
+
+
+def configure_control_bot(bot, allowed_ids, automation_lock, in_flight):
+    def authorized(event):
+        return event.sender_id in allowed_ids and event.chat_id == event.sender_id
+
+    async def switch(paused):
+        # Once acknowledged, no reply/forward from an older revision can be sent.
+        async with automation_lock:
+            set_paused(paused)
+            if paused:
+                for task in tuple(in_flight):
+                    task.cancel()
+        return 'остановил' if paused else 'продолжил работу'
+
+    @bot.on(events.NewMessage(incoming=True, pattern=r'^/(start|status|stop|resume)(?:@\w+)?(?:\s|$)'))
+    async def control_command(event):
+        if not authorized(event):
+            return
+        name = event.raw_text.split()[0].split('@')[0].casefold()
+        if name in {'/stop', '/resume'}:
+            status = await switch(name == '/stop')
+        else:
+            status = 'Сейчас остановлен. Можно отвечать вручную.' if automation_state()[0] else 'Сейчас работаю.'
+        await event.respond(status, buttons=CONTROL_BUTTONS)
+
+    @bot.on(events.CallbackQuery(data=lambda data: data in {b'pause', b'resume'}))
+    async def control_callback(event):
+        if not authorized(event):
+            await event.answer('Нет доступа', alert=True)
+            return
+        status = await switch(event.data == b'pause')
+        await event.answer(status)
+        await event.respond(status, buttons=CONTROL_BUTTONS)
 
 
 def normalized(text):
@@ -304,6 +362,8 @@ async def extract_message(ai, text, draft):
 
 
 async def deliver_one(tg, recipient):
+    if automation_state()[0]:
+        return False
     with connection() as db:
         row = db.execute('''SELECT id, payload, random_id, attempts FROM perfume_outbox
             WHERE sent=0 AND next_attempt<=? ORDER BY id LIMIT 1''', (time.time(),)).fetchone()
@@ -327,10 +387,11 @@ async def deliver_one(tg, recipient):
     return True
 
 
-async def outbox_worker(tg, recipient):
+async def outbox_worker(tg, recipient, automation_lock):
     while True:
         try:
-            worked = await deliver_one(tg, recipient)
+            async with automation_lock:
+                worked = await deliver_one(tg, recipient)
         except Exception as exc:
             worked = False
             print('[Outbox error] ' + type(exc).__name__, flush=True)
@@ -351,6 +412,9 @@ async def main():
     tg = TelegramClient(session, int(os.environ['TG_API_ID']), os.environ['TG_API_HASH'], sequential_updates=True)
     ai = genai.Client(api_key=key)
     worker = None
+    control_bot = None
+    automation_lock = asyncio.Lock()
+    in_flight = set()
     try:
         if os.getenv('TG_SESSION'):
             await tg.connect()
@@ -362,15 +426,27 @@ async def main():
         if getattr(seller, 'bot', False) or not hasattr(seller, 'first_name'):
             raise SystemExit('Order recipient must be a Telegram user account.')
         recipient = await tg.get_input_entity(seller)
+        control_token = os.getenv('CONTROL_BOT_TOKEN')
+        if control_token:
+            owner = await tg.get_me()
+            control_bot = TelegramClient(StringSession(), int(os.environ['TG_API_ID']), os.environ['TG_API_HASH'])
+            configure_control_bot(control_bot, {owner.id, seller.id}, automation_lock, in_flight)
+            await control_bot.start(bot_token=control_token)
+            print('[Control bot] Ready; private access restricted to account owner and seller.', flush=True)
 
         @tg.on(events.NewMessage(incoming=True))
         async def handle(event):
             if not event.is_private or not event.raw_text:
                 return
+            starting_state = automation_state()
+            if not accepts_message(event.date.timestamp()):
+                return
             sender = await event.get_sender()
             if sender is None or getattr(sender, 'bot', False) or getattr(sender, 'is_self', False):
                 return
             if sender.id in {seller.id, 777000}:
+                return
+            if automation_state() != starting_state:
                 return
             try:
                 previous = previous_reply(event.chat_id, event.id)
@@ -379,22 +455,37 @@ async def main():
                 if previous:
                     reply = previous[1]
                 else:
-                    extraction = (Extraction() if command(event.raw_text) or smalltalk_reply(event.raw_text) else
-                                  await extract_message(ai, event.raw_text, draft_for(event.chat_id)))
-                    reply = process_message(event.chat_id, event.id, event.raw_text,
-                                            getattr(sender, 'username', None), extraction)
-                    print('[Logged] Perfume inquiry saved.', flush=True)
-                await event.reply(reply, parse_mode=None, link_preview=False)
-                with connection() as db, db:
-                    db.execute('UPDATE parsed_logs SET replied=1 WHERE chat_id=? AND message_id=?',
-                               (event.chat_id, event.id))
+                    if command(event.raw_text) or smalltalk_reply(event.raw_text):
+                        extraction = Extraction()
+                    else:
+                        task = asyncio.create_task(extract_message(ai, event.raw_text, draft_for(event.chat_id)))
+                        in_flight.add(task)
+                        try:
+                            extraction = await task
+                        except asyncio.CancelledError:
+                            return
+                        finally:
+                            in_flight.discard(task)
+                async with automation_lock:
+                    if automation_state() != starting_state:
+                        return
+                    if not previous:
+                        reply = process_message(event.chat_id, event.id, event.raw_text,
+                                                getattr(sender, 'username', None), extraction)
+                        print('[Logged] Perfume inquiry saved.', flush=True)
+                    await event.reply(reply, parse_mode=None, link_preview=False)
+                    with connection() as db, db:
+                        db.execute('UPDATE parsed_logs SET replied=1 WHERE chat_id=? AND message_id=?',
+                                   (event.chat_id, event.id))
             except Exception as exc:
                 print('[Error] Message processing failed: ' + type(exc).__name__, flush=True)
 
-        worker = asyncio.create_task(outbox_worker(tg, recipient))
+        worker = asyncio.create_task(outbox_worker(tg, recipient, automation_lock))
         print(f'Perfume sales agent running with {GEMINI_MODEL}; cash only; delivery usually 16:00 and 20:00.', flush=True)
         await tg.run_until_disconnected()
     finally:
+        if control_bot:
+            await control_bot.disconnect()
         if worker:
             worker.cancel()
             try:

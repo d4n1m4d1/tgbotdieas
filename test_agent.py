@@ -231,6 +231,84 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(reply, 'Пожалуйста! Если появятся вопросы — пишите.')
         self.assertEqual(agent.draft_for(101), before)
 
+    def test_pause_persists_and_resume_changes_revision(self):
+        original = agent.automation_state()
+        agent.set_paused(True)
+        agent.init_db()
+        self.assertTrue(agent.automation_state()[0])
+        agent.set_paused(False)
+        self.assertFalse(agent.automation_state()[0])
+        self.assertNotEqual(agent.automation_state(), original)
+
+    def test_pause_holds_order_forwarding(self):
+        self.full_order()
+        self.message(2, 'Подтверждаю')
+        requests = []
+        async def fake_telegram(request):
+            requests.append(request)
+        agent.set_paused(True)
+        self.assertFalse(asyncio.run(agent.deliver_one(fake_telegram, 'seller')))
+        self.assertEqual(requests, [])
+        agent.set_paused(False)
+        self.assertTrue(asyncio.run(agent.deliver_one(fake_telegram, 'seller')))
+        self.assertEqual(len(requests), 1)
+
+    def test_messages_from_pause_are_not_replayed(self):
+        import time
+        during_pause = time.time() - 10
+        agent.set_paused(True)
+        self.assertFalse(agent.accepts_message(time.time()))
+        agent.set_paused(False)
+        self.assertFalse(agent.accepts_message(during_pause))
+        self.assertTrue(agent.accepts_message(time.time() + 1))
+
+    def test_control_buttons_authorization_and_cancellation(self):
+        class Bot:
+            handlers = None
+            def __init__(self):
+                self.handlers = []
+            def on(self, spec):
+                def register(handler):
+                    self.handlers.append(handler)
+                    return handler
+                return register
+
+        class Event:
+            def __init__(self, sender, chat, data):
+                self.sender_id, self.chat_id, self.data = sender, chat, data
+                self.replies, self.answers = [], []
+            async def answer(self, text, **kwargs):
+                self.answers.append(text)
+            async def respond(self, text, **kwargs):
+                self.replies.append(text)
+
+        async def scenario():
+            bot = Bot()
+            pending = asyncio.create_task(asyncio.sleep(60))
+            agent.configure_control_bot(bot, {101, 202}, asyncio.Lock(), {pending})
+            callback = bot.handlers[1]
+            outsider = Event(303, 303, b'pause')
+            await callback(outsider)
+            self.assertFalse(agent.automation_state()[0])
+            self.assertEqual(outsider.replies, [])
+            group_event = Event(101, -400, b'pause')
+            await callback(group_event)
+            self.assertFalse(agent.automation_state()[0])
+            stop = Event(101, 101, b'pause')
+            await callback(stop)
+            self.assertEqual(stop.replies, ['остановил'])
+            self.assertTrue(agent.automation_state()[0])
+            try:
+                await pending
+            except asyncio.CancelledError:
+                pass
+            self.assertTrue(pending.cancelled())
+            resume = Event(202, 202, b'resume')
+            await callback(resume)
+            self.assertEqual(resume.replies, ['продолжил работу'])
+            self.assertFalse(agent.automation_state()[0])
+        asyncio.run(scenario())
+
     def test_retry_keeps_telegram_deduplication_id(self):
         self.full_order()
         self.message(2, 'Подтверждаю')
