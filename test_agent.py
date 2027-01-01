@@ -112,6 +112,39 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.rows('perfume_outbox'), [])
         self.assertEqual(self.rows('perfume_drafts'), [])
 
+    def test_gemini_separate_messages_to_confirmed_order(self):
+        steps = [
+            ('Сыганак 13', dict(address='Сыганак 13', ask_for=['model'], follow_up='Какую модель выбрали?')),
+            ('+7 700 123 45 67', dict(phone='77000000000')),
+            ('Elf Bar 600', dict(model='Elf Bar 600')),
+            ('манго', dict(flavor='манго')),
+            ('вечерняя', dict(delivery_slot='вечерняя')),
+        ]
+        for number, (text, fields) in enumerate(steps, 1):
+            ai = self.fake_ai(dict(action='order', **fields))
+            draft = agent.draft_for(101)
+            parsed = asyncio.run(agent.extract_message(ai, text, draft))
+            self.assertEqual(json.loads(ai.calls[0]['contents'])['current_draft'], draft)
+            reply = agent.process_message(101, number, text, 'customer', parsed)
+            self.assertEqual(reply.count(agent.DELIVERY_FEE_NOTE), int(number in (1, 5)))
+            if number == 1:
+                self.assertIn('Какую модель выбрали?', reply)
+                agent.init_db()
+        self.message(6, 'Подтверждаю')
+        payload = self.rows('perfume_outbox')[0][3]
+        for value, _ in steps[:-1]:
+            self.assertIn(value, reply)
+            self.assertIn(value, payload)
+        self.assertIn('Вечерняя (21:00)', payload)
+
+    def test_empty_draft_and_stale_follow_up(self):
+        first = self.message(1, 'Хочу заказать', action='order')
+        self.assertIn(agent.DELIVERY_FEE_NOTE, first)
+        second = self.message(2, 'Сыганак 13', address='Сыганак 13',
+                              ask_for=['address'], follow_up='Какой адрес?')
+        self.assertNotIn('Какой адрес?', second)
+        self.assertNotIn(agent.DELIVERY_FEE_NOTE, second)
+
     def test_collect_across_messages_and_restart(self):
         reply = self.message(1, 'Хочу Elf Bar 600', action='order', model='Elf Bar 600')
         self.assertIn('адрес', reply)
