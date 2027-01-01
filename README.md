@@ -44,9 +44,12 @@ Prices are read from post 8 of https://t.me/TempleSmok/8 via Telethon at startup
 refreshed every 5 minutes (and before processing messages when stale), so price edits
 in the channel are picked up automatically. Model matching handles Russian/Latin
 spelling and shorthand such as «вака 20к»; no price is invented for unknown models.
-When deterministic matching fails, Gemini picks the nearest catalog model (cached per
-draft and catalog revision). The forwarded final price and the customer's summary total
-are the catalog price plus 1000 for delivery.
+Gemini matches every ordered model that is not an exact catalog name (cached per catalog
+revision). The order then uses the catalog name. If nothing matches, or several entries fit,
+the customer is asked to clarify the model. If Gemini is unavailable, the customer's wording
+is kept. Temporary Gemini server errors are retried; if message parsing still fails, the
+customer is asked to resend. The forwarded final price and the summary total are the
+catalog price plus 1000 for delivery.
 When the customer has no username, the Клиент line contains their `tg://user?id=...`
 contact link. A durable SQLite outbox retries failed sends
 with Telegram's persisted random_id to reduce duplicates after restarts. The manager,

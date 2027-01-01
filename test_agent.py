@@ -749,47 +749,24 @@ class WorkflowTests(unittest.TestCase):
             '16000',
         ]))
 
-    def test_ai_closest_price_match_when_model_cannot_be_parsed(self):
-        import time
+    def test_new_model_is_matched_on_the_same_message(self):
         prices = agent.parse_catalog_prices(CATALOG_POST_TEXT)
-        self.assertIsNone(agent.price_for('вака 15к', prices))
-        with agent.connection() as db, db:
-            db.execute('INSERT INTO perfume_drafts VALUES (?, ?, 1, ?)',
-                       (101, json.dumps({'address': 'сыганак 13', 'phone': '87754484800',
-                                         'model': 'вака 15к', 'flavor': 'манго',
-                                         'delivery_slot': 'Дневная (16:00)'}), time.time()))
-        ai = self.fake_ai({'model': 'Waka 20000'})
-        resolved = asyncio.run(agent.resolve_order_prices(ai, 'Подтверждаю', 101, prices))
-        self.assertEqual(len(ai.calls), 1)
-        self.assertEqual(resolved['вака 15к'], '15000')
-        # Cached AI match avoids repeated calls; deterministic matches never call AI.
-        ai2 = self.fake_ai({'model': 'Waka 20000'})
-        self.assertEqual(asyncio.run(agent.resolve_order_prices(ai2, 'Подтверждаю', 101, prices)), resolved)
-        self.assertEqual(ai2.calls, [])
-        with agent.connection() as db, db:
-            db.execute("UPDATE perfume_drafts SET details=?",
-                       (json.dumps({'address': 'сыганак 13', 'phone': '87754484800',
-                                    'model': 'вака 20к', 'flavor': 'манго',
-                                    'delivery_slot': 'Дневная (16:00)'}),))
-        self.assertEqual(asyncio.run(agent.resolve_order_prices(ai2, 'Подтверждаю', 101, prices)), prices)
-        self.assertEqual(ai2.calls, [])
-        with agent.connection() as db, db:
-            db.execute("UPDATE perfume_drafts SET details=?",
-                       (json.dumps({'address': 'сыганак 13', 'phone': '87754484800',
-                                    'model': 'вака 15к', 'flavor': 'манго',
-                                    'delivery_slot': 'Дневная (16:00)'}),))
-        self.message(2, 'Подтверждаю', prices=resolved)
-        self.assertTrue(self.rows('perfume_outbox')[0][3].endswith('\n\n16000'))
+        extraction = agent.Extraction(action='order', model='вака двадцатка')
+        resolved, _, rejected = asyncio.run(agent.resolve_order_model(
+            self.fake_ai({'model': 'Waka 20000'}), 'хочу вака двадцатка', 101, extraction, prices))
+        self.assertEqual((resolved.model, rejected), ('Waka 20000', None))
 
-    def test_ai_price_match_rejects_unknown_and_handles_errors(self):
+    def test_unmatched_model_asks_to_clarify_and_keeps_other_details(self):
         prices = agent.parse_catalog_prices(CATALOG_POST_TEXT)
-        self.assertIsNone(asyncio.run(agent.closest_price_with_ai(
-            self.fake_ai({'model': None}), 'вака 15к', prices)))
-        self.assertIsNone(asyncio.run(agent.closest_price_with_ai(
-            self.fake_ai({'model': 'Неизвестный бренд 999'}), 'вака 15к', prices)))
-        self.assertEqual(asyncio.run(agent.closest_price_with_ai(
-            self.fake_ai({'model': '  waka 20000  '}), 'вака 15к', prices)), '15000')
+        extraction = agent.Extraction(action='order', model='вака 15к', flavor='манго',
+                                      address='сыганак 13')
+        resolved, _, rejected = asyncio.run(agent.resolve_order_model(
+            self.fake_ai({'model': None}), 'вака 15к манго', 101, extraction, prices))
+        reply = agent.process_message(101, 1, 'вака 15к манго', 'customer', resolved, prices, rejected)
+        self.assertIn('Не нашёл модель «вака 15к»', reply)
+        self.assertEqual(agent.draft_for(101), {'flavor': 'манго', 'address': 'сыганак 13'})
 
+    def test_gemini_outage_does_not_reject_model(self):
         class BrokenAI:
             def __init__(self):
                 self.aio = SimpleNamespace(models=SimpleNamespace(generate_content=self.generate))
@@ -797,7 +774,32 @@ class WorkflowTests(unittest.TestCase):
             async def generate(self, **kwargs):
                 raise ConnectionError('synthetic Gemini failure')
 
-        self.assertIsNone(asyncio.run(agent.closest_price_with_ai(BrokenAI(), 'вака 15к', prices)))
+        prices = agent.parse_catalog_prices(CATALOG_POST_TEXT)
+        extraction = agent.Extraction(action='order', model='вака 15к')
+        resolved, _, rejected = asyncio.run(agent.resolve_order_model(
+            BrokenAI(), 'вака 15к', 101, extraction, prices))
+        self.assertEqual((resolved.model, rejected), ('вака 15к', None))
+
+    def test_server_error_is_retried(self):
+        calls = []
+
+        async def generate(**kwargs):
+            calls.append(1)
+            if len(calls) < 3:
+                raise agent.errors.ServerError(503, {'error': {'message': 'busy'}})
+            return 'ok'
+
+        ai = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+        delays, agent.GEMINI_RETRY_DELAYS = agent.GEMINI_RETRY_DELAYS, (0, 0)
+        try:
+            self.assertEqual(asyncio.run(agent.generate_with_retry(ai, 5)), 'ok')
+        finally:
+            agent.GEMINI_RETRY_DELAYS = delays
+        self.assertEqual(len(calls), 3)
+
+    def test_exact_name_beats_longer_variant(self):
+        prices = {'Waka 10000': '100', 'Waka 10000 Pro': '200'}
+        self.assertEqual(agent.price_for('Waka 10000', prices), '100')
 
     def test_unlisted_model_omits_price(self):
         self.message(1, 'Заказ', prices={}, action='order',
