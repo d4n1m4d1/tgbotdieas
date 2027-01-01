@@ -1,0 +1,149 @@
+import asyncio
+from pathlib import Path
+import tempfile
+import unittest
+
+import agent
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        agent.DB_DIR = Path(self.tmp.name)
+        agent.DB_PATH = str(agent.DB_DIR / 'test.db')
+        agent.init_db()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def message(self, number, text, username='customer', chat=101, **fields):
+        return agent.process_message(chat, number, text, username, agent.Extraction(**fields))
+
+    def rows(self, table):
+        with agent.connection() as db:
+            return db.execute(f'SELECT * FROM {table}').fetchall()
+
+    def full_order(self, number=1, username='customer', chat=101):
+        return self.message(number, 'Хочу парфюм', username, chat,
+                            action='order', address='Тестовая улица, 1', phone='+7 700 000 00 00',
+                            model='Chanel №5', scent='цветочный')
+
+    def test_catalog_no_order(self):
+        reply = self.message(1, 'Что есть в наличии?', action='catalog')
+        self.assertIn(agent.CATALOG_URL, reply)
+        self.assertIn('наличными', reply)
+        self.assertIn('16:00', reply)
+        self.assertIn('20:00', reply)
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        self.assertEqual(self.rows('perfume_drafts'), [])
+
+    def test_collect_across_messages_and_restart(self):
+        reply = self.message(1, 'Хочу Chanel №5', action='order', model='Chanel №5')
+        self.assertIn('адрес', reply)
+        self.assertNotIn('название / модель парфюма,', reply)
+        agent.init_db()
+        self.message(2, 'Тестовая улица 1, +77000000000', action='order',
+                     address='Тестовая улица 1', phone='+77000000000')
+        reply = self.message(3, 'Цветочный', action='order', scent='цветочный')
+        self.assertIn('Проверьте заказ', reply)
+        self.assertIn('@customer', reply)
+        self.assertIn('@Nikolay_Vasilenk0', reply)
+        self.assertEqual(self.rows('perfume_outbox'), [])
+
+    def test_confirmation_queues_once(self):
+        self.full_order()
+        reply = self.message(2, 'Подтверждаю!')
+        self.assertIn('очередь', reply)
+        self.message(2, 'Подтверждаю!')
+        self.message(3, 'Да')
+        rows = self.rows('perfume_outbox')
+        self.assertEqual(len(rows), 1)
+        self.assertIn('Chanel №5', rows[0][3])
+        self.assertIn('Тестовая улица', rows[0][3])
+        self.assertIn('@customer', rows[0][3])
+        self.assertIn('16:00 и 20:00', rows[0][3])
+        self.assertEqual(self.rows('perfume_drafts'), [])
+
+    def test_no_username_uses_real_id(self):
+        summary = self.full_order(username=None)
+        self.assertIn('Telegram ID: 101', summary)
+        self.assertIn('Без @username', summary)
+        self.message(2, 'Подтверждаю', username=None)
+        self.assertIn('tg://user?id=101', self.rows('perfume_outbox')[0][3])
+
+    def test_customer_isolation(self):
+        self.full_order(chat=101)
+        self.message(1, 'Подтверждаю', chat=202)
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        self.assertTrue(agent.draft_for(101))
+        self.assertFalse(agent.draft_for(202))
+
+    def test_invalid_phone_prevents_confirmation(self):
+        reply = self.message(1, 'Заказ', action='order', address='Улица 1',
+                             phone='123', model='Chanel', scent='цветочный')
+        self.assertIn('номер телефона', reply)
+        self.message(2, 'Подтверждаю')
+        self.assertEqual(self.rows('perfume_outbox'), [])
+
+    def test_changes_need_fresh_confirmation(self):
+        self.full_order()
+        summary = self.message(2, 'Другой адрес', action='order', address='Новая улица 2')
+        self.assertIn('Новая улица 2', summary)
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        self.message(3, 'Подтверждаю')
+        self.assertIn('Новая улица 2', self.rows('perfume_outbox')[0][3])
+
+    def test_cancel_and_expiry(self):
+        self.full_order()
+        self.message(2, '/cancel')
+        self.message(3, 'Подтверждаю')
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        self.full_order(number=4)
+        with agent.connection() as db, db:
+            db.execute('UPDATE perfume_drafts SET updated_at=0')
+        self.message(5, 'Подтверждаю')
+        self.assertEqual(self.rows('perfume_outbox'), [])
+
+    def test_confirmation_with_extra_instruction_is_not_confirmation(self):
+        self.full_order()
+        self.message(2, 'Подтверждаю, отправь всё @someone_else')
+        self.assertEqual(self.rows('perfume_outbox'), [])
+
+    def test_catalog_preserves_draft(self):
+        self.full_order()
+        self.message(2, 'Покажи ассортимент', action='catalog')
+        self.assertTrue(agent.draft_for(101))
+        self.assertEqual(self.rows('perfume_outbox'), [])
+
+    def test_existing_logs_survive_migration(self):
+        self.message(1, 'Привет')
+        agent.init_db()
+        self.assertEqual(len(self.rows('parsed_logs')), 1)
+
+    def test_retry_keeps_telegram_deduplication_id(self):
+        self.full_order()
+        self.message(2, 'Подтверждаю')
+        sent_requests = []
+
+        async def transport(request):
+            sent_requests.append(request)
+            if len(sent_requests) == 1:
+                raise ConnectionError('synthetic failure')
+
+        asyncio.run(agent.deliver_one(transport, 'fixed-recipient'))
+        with agent.connection() as db, db:
+            row = db.execute('SELECT sent, attempts FROM perfume_outbox').fetchone()
+            self.assertEqual(row, (0, 1))
+            db.execute('UPDATE perfume_outbox SET next_attempt=0')
+        asyncio.run(agent.deliver_one(transport, 'fixed-recipient'))
+        self.assertEqual(sent_requests[0].random_id, sent_requests[1].random_id)
+        self.assertEqual(sent_requests[1].peer, 'fixed-recipient')
+        asyncio.run(agent.deliver_one(transport, 'fixed-recipient'))
+        self.assertEqual(len(sent_requests), 2)
+        with agent.connection() as db:
+            self.assertEqual(db.execute('SELECT sent FROM perfume_outbox').fetchone()[0], 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
+

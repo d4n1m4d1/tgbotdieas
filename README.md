@@ -1,40 +1,63 @@
-# Telegram Gemini agent
+# Telegram perfume sales assistant
 
-Install Python 3.12+, then run:
+A Telethon assistant for a personal Telegram account. Incoming text DMs are
+classified by Gemini; order handling and forwarding are controlled by Python.
+
+## Customer flow
+
+- Identifies itself as an automated perfume sales consultant.
+- Collects delivery address, phone number, perfume name/model and scent across messages.
+- Reads the sender's actual Telegram username; uses their Telegram ID/contact link if absent.
+- Availability, selection, catalog and price questions receive https://t.me/parfum_on_raspiv.
+- Every reply states cash-only payment and deliveries usually at 16:00 and 20:00.
+  The seller must agree on the exact time; availability and prices are never invented.
+- Shows a full summary and names @Nikolay_Vasilenk0 as the recipient of the order details.
+- Queues an order only after the customer explicitly confirms that summary.
+- /cancel clears an unsubmitted draft. Cancellation of submitted orders requires the seller.
+- Drafts expire after 24 hours. Catalog questions preserve an existing draft.
+- This assistant handles perfume only.
+
+Confirmed order notifications include address, phone, model, scent, Telegram
+username/ID and cash/delivery terms. A durable SQLite outbox retries failed sends
+with Telegram's persisted random_id to reduce duplicates after restarts. The seller,
+bots, groups, outgoing messages and Telegram's login service chat are excluded
+from customer handling. Logs contain status/error types rather than customer details.
+Raw messages, drafts and order details are stored in SQLite on the attached volume.
+
+## Setup
+
+Use Python 3.12+:
 
     python -m venv .venv
     .venv\Scripts\python -m pip install -r requirements.txt
     Copy-Item .env.example .env
 
-Set TG_API_ID and TG_API_HASH from https://my.telegram.org/apps in .env.
-Set GOOGLE_API_KEY there, or inject it into the process environment from your vault.
-Run `.venv\Scripts\python setup_session.py` interactively. Telegram will request
-phone number, login code and 2FA password. Credentials are saved to ignored .env;
-the session string is never printed. A Telegram Desktop login is a separate session.
-
-Run locally: `.venv\Scripts\python agent.py`.
+Set TG_API_ID and TG_API_HASH from https://my.telegram.org/apps in ignored .env.
+Set GOOGLE_API_KEY (or GEMINI_API_KEY) through .env or the process environment.
+Run `.venv\Scripts\python setup_session.py` interactively for the initial phone,
+code and 2FA login. It saves TG_SESSION to ignored .env without printing it.
+Run locally with `.venv\Scripts\python agent.py`.
+Do not run the local account session while the Railway instance is running.
 
 ## Railway
 
-Connect a private GitHub repository. railway.json supplies the start command.
-Attach a volume at /data and set DB_DIR=/data, TG_API_ID, TG_API_HASH,
-TG_SESSION, GOOGLE_API_KEY, GEMINI_MODEL=gemini-3.5-flash-lite,
-and PYTHONUNBUFFERED=1 as Railway variables. Do not create a public domain.
-Only run one replica with this SQLite volume and Telegram session.
-Check current Free/trial limits: continuous operation may require a paid plan.
+railway.json supplies `python -u agent.py`. Attach a volume at /data and set:
+TG_API_ID, TG_API_HASH, TG_SESSION, GOOGLE_API_KEY, DB_DIR=/data,
+GEMINI_MODEL=gemini-3.5-flash-lite and PYTHONUNBUFFERED=1.
+Use one replica. No public domain is needed. Existing parsed_logs are retained;
+new draft/outbox tables are created automatically. Startup resolves the fixed
+order recipient and fails visibly if the account cannot be found.
 
-## Behavior
+## Verification
 
-Processes new incoming text DMs from human users. Sends their message text to
-Google Gemini to extract intent, quantity, email and an automated acknowledgement.
-Stores raw text and parsed data in SQLite; logs do not print message contents.
-Ignores groups, outgoing messages and bots. Does not execute instructions in DMs.
-A crash between sending a reply and marking it saved may produce a duplicate reply.
-Failed messages are logged by error type; automatic message retries are not enabled.
-The example provides acknowledgements, not actual booking or inventory integration.
+    python -m unittest discover -p test_agent.py -v
 
-## Publishing
+Tests use temporary SQLite files and a simulated Telegram transport. They send no
+real Telegram messages. A crash between replying and marking a message replied
+may duplicate a customer acknowledgement; order notification retries retain their
+Telegram deduplication ID. Failed Gemini calls are logged by exception type and
+wait for a new customer message rather than automatically repeating an API call.
 
-Before committing, run `git status --short --ignored` and ensure .env, database and
-session files are ignored. Never commit credentials. Verify the remote repository
-is private before pushing. Deploy only after session setup and variables are ready.
+Before committing, verify .env, session and database files are ignored. Never
+publish credentials. Railway's running cost and trial availability depend on the
+account plan and resource usage.
