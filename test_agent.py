@@ -372,6 +372,110 @@ class WorkflowTests(unittest.TestCase):
         self.message(2, 'Нужен оператор')
         self.assertIn('самовывоз', self.rows('perfume_outbox')[0][3])
 
+    def handoff(self, start=1, chat=101):
+        self.message(start, 'Наличных нет, хочу переводом', chat=chat,
+                     action='question', question_topic='payment', needs_operator=True,
+                     operator_reason='Нет наличных, хочет оплатить переводом.')
+        self.message(start + 1, 'Да', chat=chat)
+
+    def test_handoff_pauses_only_that_client_and_survives_restart(self):
+        import time
+        self.handoff()
+        agent.init_db()
+        self.assertFalse(agent.accepts_message(time.time() + 1, 101))
+        self.assertTrue(agent.accepts_message(time.time() + 1, 202))
+        agent.set_paused(True)
+        agent.set_paused(False)
+        self.assertTrue(agent.client_state(101)[0])
+
+    def test_client_card_has_russian_problem_id_and_pause_time(self):
+        self.handoff()
+        row = self.rows('client_pauses')[0]
+        card = agent.client_card(row)
+        self.assertIn('Telegram ID клиента: 101', card)
+        self.assertIn('Проблема: Нет наличных, хочет оплатить переводом.', card)
+        self.assertIn('Приостановлен:', card)
+        self.assertIn('(UTC)', card)
+        self.assertIn('@customer', card)
+
+    def test_resume_ignores_messages_sent_during_handoff(self):
+        import time
+        self.handoff()
+        pause_id = self.rows('client_pauses')[0][0]
+        old_message_time = time.time() - 5
+        self.assertTrue(agent.resume_client(pause_id))
+        self.assertFalse(agent.accepts_message(old_message_time, 101))
+        self.assertTrue(agent.accepts_message(time.time() + 1, 101))
+
+    def test_handoff_sends_operator_notice_but_holds_orders(self):
+        self.full_order()
+        self.message(2, 'Подтверждаю')
+        self.handoff(start=3)
+        requests = []
+        async def send(request):
+            requests.append(request)
+        asyncio.run(agent.deliver_one(send, 'seller'))
+        self.assertIn('Нужен оператор', requests[0].message)
+        self.assertFalse(asyncio.run(agent.deliver_one(send, 'seller')))
+        agent.resume_client(self.rows('client_pauses')[0][0])
+        asyncio.run(agent.deliver_one(send, 'seller'))
+        self.assertIn('Новый подтверждённый заказ', requests[1].message)
+
+    def test_bot_card_is_queued_and_not_sent_twice(self):
+        self.handoff()
+        requests = []
+        async def send(token, seller_id, row):
+            requests.append((seller_id, row[1], agent.client_card(row)))
+        asyncio.run(agent.deliver_control_notice('test-token', 202, send))
+        asyncio.run(agent.deliver_control_notice('test-token', 202, send))
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0][:2], (202, 101))
+        self.assertIn('Проблема:', requests[0][2])
+
+    def test_only_nikolay_can_resume_and_stale_button_is_safe(self):
+        self.handoff()
+        first_id = self.rows('client_pauses')[0][0]
+
+        class Bot:
+            def __init__(self):
+                self.handlers = []
+            def on(self, spec):
+                def register(handler):
+                    self.handlers.append(handler)
+                    return handler
+                return register
+
+        class Event:
+            def __init__(self, sender, pause_id):
+                self.sender_id = self.chat_id = sender
+                self.data = f'resume_client:{pause_id}'.encode()
+                self.answers, self.edits = [], []
+            async def answer(self, text, **kwargs):
+                self.answers.append(text)
+            async def edit(self, text, **kwargs):
+                self.edits.append(text)
+
+        async def scenario():
+            bot = Bot()
+            agent.configure_control_bot(bot, {101, 202}, asyncio.Lock(), set(), seller_id=202)
+            callback = bot.handlers[1]
+            owner = Event(101, first_id)
+            await callback(owner)
+            self.assertTrue(agent.client_state(101)[0])
+            self.assertEqual(owner.edits, [])
+            seller = Event(202, first_id)
+            await callback(seller)
+            self.assertFalse(agent.client_state(101)[0])
+            self.assertIn('Возобновлён:', seller.edits[0])
+            self.handoff(start=3)
+            second_id = self.rows('client_pauses')[-1][0]
+            self.assertNotEqual(second_id, first_id)
+            await callback(Event(202, first_id))
+            self.assertTrue(agent.client_state(101)[0])
+            await callback(Event(202, second_id))
+            self.assertFalse(agent.client_state(101)[0])
+        asyncio.run(scenario())
+
     def test_retry_keeps_telegram_deduplication_id(self):
         self.full_order()
         self.message(2, 'Подтверждаю')

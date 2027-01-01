@@ -89,3 +89,22 @@ The notice includes a short problem summary, the original triggering message and
 the actual customer username/Telegram contact link. Handoffs use the same durable
 retry queue and pause switch, but are stored separately from orders by message kind.
 No completed order or address/phone is required to request an operator.
+
+## Individual customer takeover
+
+New customer consent to an operator handoff atomically pauses that customer chat.
+The final acknowledgement is the last automated customer reply until Nikolay
+resumes the specific chat. Drafts remain saved, regular order forwarding for that
+customer is held, and the operator notice can still reach Nikolay. Other customer
+chats continue normally. The global Resume button never clears individual pauses.
+
+@nikolaystop_bot sends Nikolay a separate Russian message for each handoff, with
+Telegram ID, username, the problem, original message and pause time (explicit UTC).
+The message has a «Продолжить для этого клиента» button; only the resolved Nikolay
+account may use it. Resuming updates the card and records the resume time. Messages
+received during the individual pause are not replayed. Old cards cannot resume a
+newer pause for the same customer. Individual pauses survive process restarts.
+
+Nikolay must have pressed Start in @nikolaystop_bot so Telegram permits the bot to
+send him cards. Failed card notifications remain queued for retry; /start or /status
+also lists active paused chats. Bot notification errors log types rather than tokens.
