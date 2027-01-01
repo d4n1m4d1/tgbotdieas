@@ -31,9 +31,9 @@ class WorkflowTests(unittest.TestCase):
     def test_catalog_no_order(self):
         reply = self.message(1, 'Что есть в наличии?', action='catalog')
         self.assertIn(agent.CATALOG_URL, reply)
-        self.assertIn('наличными', reply)
-        self.assertIn('16:00', reply)
-        self.assertIn('20:00', reply)
+        self.assertNotIn('наличными', reply)
+        self.assertNotIn('16:00', reply)
+        self.assertNotIn('20:00', reply)
         self.assertEqual(self.rows('perfume_outbox'), [])
         self.assertEqual(self.rows('perfume_drafts'), [])
 
@@ -45,7 +45,7 @@ class WorkflowTests(unittest.TestCase):
         self.message(2, 'Тестовая улица 1, +77000000000', action='order',
                      address='Тестовая улица 1', phone='+77000000000')
         reply = self.message(3, 'Цветочный', action='order', scent='цветочный')
-        self.assertIn('Проверьте заказ', reply)
+        self.assertIn('Всё верно?', reply)
         self.assertIn('@customer', reply)
         self.assertIn('@Nikolay_Vasilenk0', reply)
         self.assertEqual(self.rows('perfume_outbox'), [])
@@ -126,7 +126,7 @@ class WorkflowTests(unittest.TestCase):
                      address='Тестовая 3', phone='+77777777', model='leather tom ford')
         reply = self.message(3, '+77000000000, leather tom ford', action='order',
                              phone='+77000000000', model='leather tom ford')
-        self.assertIn('Проверьте заказ', reply)
+        self.assertIn('Всё верно?', reply)
         self.assertIn('как в выбранной модели', reply)
         self.assertEqual(self.rows('perfume_outbox'), [])
         self.message(4, 'Подтверждаю')
@@ -140,7 +140,7 @@ class WorkflowTests(unittest.TestCase):
                        (101, json.dumps({'address':'Тестовая 3', 'phone':'+77000000000',
                                          'model':'tom ford leather'}), time.time()))
         reply = self.message(1, 'Подтверждаю')
-        self.assertIn('Проверьте заказ', reply)
+        self.assertIn('Всё верно?', reply)
         self.assertEqual(self.rows('perfume_outbox'), [])
         self.message(2, 'Подтверждаю')
         self.assertEqual(len(self.rows('perfume_outbox')), 1)
@@ -176,6 +176,7 @@ class WorkflowTests(unittest.TestCase):
         before = agent.draft_for(101)
         reply = self.message(2, 'Во сколько доставка?', action='question', question_topic='delivery')
         self.assertIn('16:00 и 20:00', reply)
+        self.assertNotIn('наличными', reply)
         self.assertEqual(agent.draft_for(101), before)
 
     def test_pickup_and_delivery_fee_are_not_invented(self):
@@ -210,6 +211,25 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('только наличными', reply)
         self.assertIn('Тестовая 2', reply)
         self.assertEqual(agent.draft_for(101)['address'], 'Тестовая 2')
+
+    def test_notices_only_appear_where_relevant(self):
+        for i, text in enumerate(('Привет', 'Спасибо', 'Окей', '/cancel'), 1):
+            reply = self.message(i, text)
+            self.assertNotIn('наличными', reply)
+            self.assertNotIn('16:00', reply)
+        summary = self.full_order(number=5)
+        self.assertIn('наличными', summary)
+        self.assertIn('16:00', summary)
+        reply = self.message(6, 'Подтверждаю')
+        self.assertNotIn('наличными', reply)
+        self.assertNotIn('16:00', reply)
+
+    def test_thanks_does_not_repeat_summary(self):
+        self.full_order()
+        before = agent.draft_for(101)
+        reply = self.message(2, 'Спасибо')
+        self.assertEqual(reply, 'Пожалуйста! Если появятся вопросы — пишите.')
+        self.assertEqual(agent.draft_for(101), before)
 
     def test_retry_keeps_telegram_deduplication_id(self):
         self.full_order()

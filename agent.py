@@ -86,6 +86,17 @@ def command(text):
     return None
 
 
+def smalltalk_reply(text):
+    text = normalized(text)
+    if text in {'спасибо', 'спасибо большое', 'благодарю', 'thanks', 'thank you'}:
+        return 'Пожалуйста! Если появятся вопросы — пишите.'
+    if text in {'ок', 'окей', 'понятно', 'хорошо', 'okay', 'ok'}:
+        return 'Хорошо.'
+    if text in {'привет', 'здравствуйте', 'добрый день', 'добрый вечер', 'hello', 'hi'}:
+        return 'Здравствуйте! Я помощник магазина парфюма. Какой аромат ищете?'
+    return None
+
+
 def draft_for(chat_id):
     with connection() as db:
         row = db.execute('SELECT details FROM perfume_drafts WHERE chat_id=? AND updated_at>?',
@@ -127,10 +138,20 @@ def customer_identity(chat_id, username):
 
 
 def summary_reply(details, chat_id, username):
-    return ('Проверьте заказ парфюма:\n' + details_text(details)
+    return ('Всё верно?\n' + details_text(details)
             + '\nTelegram: ' + customer_identity(chat_id, username) + '\n' + TERMS
-            + f'\nПосле подтверждения эти данные передадим @{ORDER_RECIPIENT} для оформления.'
-            + '\nОтветьте «Подтверждаю» или пришлите исправления. Отмена: /cancel.')
+            + f'\nЕсли всё правильно, напишите «Подтверждаю» — передам данные @{ORDER_RECIPIENT}.'
+            + '\nЕсли нужно что-то изменить, просто напишите. Отмена: /cancel.')
+
+
+def request_details(missing):
+    if missing == ['адрес доставки']:
+        return 'Подскажите адрес доставки.'
+    if missing == ['номер телефона с кодом страны']:
+        return 'Напишите номер телефона с кодом страны, пожалуйста.'
+    if missing == ['название / модель парфюма']:
+        return 'Какой парфюм хотите заказать?'
+    return 'Подскажите ещё: ' + ', '.join(missing) + '.'
 
 
 def faq_topic(text):
@@ -147,25 +168,25 @@ def answer_question(db, chat_id, text, extraction):
     if topic == 'other':
         topic = extraction.question_topic
     if topic == 'payment':
-        return ('Оплата только наличными. Перевод, карта, Kaspi и QR не принимаются.\n' + TERMS)
+        return 'Оплата только наличными. Перевод, карта, Kaspi и QR не принимаются.'
     if topic == 'delivery':
-        return TERMS + ' Гарантировать конкретный час или дату без согласования с продавцом не могу.'
+        return 'Обычно доставляем в 16:00 и 20:00. Точное время согласует продавец.'
     if topic in {'pickup', 'delivery_fee'}:
         subject = 'Возможность самовывоза и адрес точки' if topic == 'pickup' else 'Стоимость доставки'
-        return f'{subject} нужно уточнить у продавца @{ORDER_RECIPIENT}.\n' + TERMS
+        return f'{subject} нужно уточнить у продавца @{ORDER_RECIPIENT}.'
     if topic == 'ordering':
-        return ('Пришлите адрес доставки, номер телефона с кодом страны и название парфюма. '
-                'Я покажу сводку; после вашего «Подтверждаю» передам заявку продавцу.\n' + TERMS)
+        return ('Напишите, какой парфюм хотите, адрес доставки и номер телефона. '
+                'Соберу заказ, покажу итог и после вашего подтверждения передам продавцу.')
     if topic == 'order_status':
         row = db.execute('SELECT sent FROM perfume_outbox WHERE chat_id=? ORDER BY id DESC LIMIT 1',
                          (chat_id,)).fetchone()
         if row:
             status = ('Заявка передана продавцу.' if row[0] else
                       'Заявка в очереди на отправку продавцу; отправка будет повторена автоматически.')
-            return status + ' Точный статус доставки уточняет продавец.\n' + TERMS
-        return 'Подтверждённой заявки пока нет. Можем продолжить оформление заказа.\n' + TERMS
+            return status + ' По самой доставке подскажет продавец.'
+        return 'Подтверждённой заявки пока нет. Хотите продолжить оформление?'
     answer = (extraction.answer or '').strip()
-    return (answer or f'Эту информацию нужно уточнить у продавца @{ORDER_RECIPIENT}.') + '\n' + TERMS
+    return answer or f'Это лучше уточнить у продавца @{ORDER_RECIPIENT}.'
 
 
 def process_message(chat_id, message_id, text, username, extraction):
@@ -183,9 +204,8 @@ def process_message(chat_id, message_id, text, username, extraction):
         action = command(text)
         if action == 'cancel':
             db.execute('DELETE FROM perfume_drafts WHERE chat_id=?', (chat_id,))
-            reply = ('Черновик заказа отменён. ' if details else
-                     'Активного черновика нет. Для отмены уже переданного заказа свяжитесь с продавцом. ')
-            reply += TERMS
+            reply = ('Хорошо, черновик заказа отменён.' if details else
+                     'Активного черновика нет. Если заказ уже передан, отмену нужно согласовать с продавцом.')
         elif action == 'confirm':
             if awaiting and all(details.get(name) for name in REQUIRED_FIELDS):
                 payload = ('Новый подтверждённый заказ парфюма\n'
@@ -197,8 +217,8 @@ def process_message(chat_id, message_id, text, username, extraction):
                     (chat_id, confirmation_id, payload, random_id) VALUES (?, ?, ?, ?)''',
                            (chat_id, message_id, payload, secrets.randbits(63)))
                 db.execute('DELETE FROM perfume_drafts WHERE chat_id=?', (chat_id,))
-                reply = (f'Заявка принята и поставлена в очередь на отправку @{ORDER_RECIPIENT}. '
-                         'Продавец уточнит наличие, цену и доставку. ' + TERMS)
+                reply = ('Спасибо! Заказ подтверждён и поставлен в очередь на отправку продавцу. '
+                         'Он уточнит наличие и свяжется с вами.')
             elif all(details.get(name) for name in REQUIRED_FIELDS):
                 # Recover drafts saved by the old version that required scent twice.
                 db.execute('UPDATE perfume_drafts SET awaiting_confirmation=1, updated_at=? WHERE chat_id=?',
@@ -206,9 +226,11 @@ def process_message(chat_id, message_id, text, username, extraction):
                 reply = summary_reply(details, chat_id, username)
             else:
                 missing = [FIELD_LABELS[name] for name in REQUIRED_FIELDS if not details.get(name)]
-                reply = 'Для завершения заказа пришлите: ' + ', '.join(missing) + '.\n' + TERMS
+                reply = request_details(missing)
         elif extraction.action == 'catalog':
-            reply = f'Актуальный ассортимент: {CATALOG_URL}\n{TERMS}'
+            reply = f'Вот актуальный ассортимент:\n{CATALOG_URL}'
+        elif smalltalk_reply(text):
+            reply = smalltalk_reply(text)
         elif (extraction.action == 'question' or faq_topic(text) != 'other') and not clean_patch(extraction):
             # Questions must neither erase details nor restart the collection checklist.
             reply = answer_question(db, chat_id, text, extraction)
@@ -224,18 +246,13 @@ def process_message(chat_id, message_id, text, username, extraction):
                     updated_at=excluded.updated_at''',
                            (chat_id, json.dumps(details, ensure_ascii=False), int(awaiting), time.time()))
                 if missing:
-                    reply = 'Для заказа парфюма пришлите: ' + ', '.join(missing) + '.\n' + TERMS
+                    reply = request_details(missing)
                     if extraction.phone and 'phone' not in patch:
-                        reply = 'Номер телефона должен содержать 10–15 цифр, включая код страны.\n' + reply
+                        reply = 'Пришлите номер полностью, с кодом страны — нужно 10–15 цифр.\n' + reply
                 else:
                     reply = summary_reply(details, chat_id, username)
             else:
-                reply = ('Здравствуйте! Я автоматический продавец-консультант по парфюму. '
-                         'Для заказа нужны адрес доставки, номер телефона и название парфюма / аромата. '
-                         'Пожелания к запаху можно добавить отдельно. '
-                         'Ваш Telegram username определю автоматически; если его нет, передам Telegram ID.\n'
-                         f'Ассортимент: {CATALOG_URL}\n{TERMS}\n'
-                         'Наличие и цену уточнит продавец; я не подтверждаю бронь или доставку.')
+                reply = 'Здравствуйте! Я помощник магазина парфюма. Какой аромат ищете?'
             if extraction.question_topic != 'other' or faq_topic(text) != 'other':
                 # Keep explicitly supplied details in mixed "address + question" messages.
                 reply = answer_question(db, chat_id, text, extraction) + '\n\n' + reply
@@ -262,7 +279,10 @@ async def extract_message(ai, text, draft):
                 'delivery_fee for shipping/delivery cost. These are separate topics. For a message combining order details '
                 'and a question, extract the provided fields AND set question_topic. Return other for greetings, '
                 'unrelated or non-perfume purchase requests. For topic=other questions, write a short helpful '
-                'answer in Russian using ONLY these verified shop facts: payment is cash only (no transfers, '
+                'answer in natural, friendly Russian, usually one or two short sentences. Answer the actual '
+                'question without canned introductions or an order checklist. Mention payment ONLY if asked '
+                'about payment, and delivery times ONLY if asked about delivery times. Never append payment '
+                'or delivery boilerplate to unrelated answers. Use ONLY these verified shop facts: payment is cash only (no transfers, '
                 'cards, Kaspi or QR); delivery is usually at 16:00 and 20:00, exact time/date agreed by seller; '
                 f'catalog is {CATALOG_URL}; orders go to @{ORDER_RECIPIENT} after customer confirmation; '
                 'required order fields are address, phone, perfume name; scent preferences are optional. '
@@ -359,7 +379,7 @@ async def main():
                 if previous:
                     reply = previous[1]
                 else:
-                    extraction = (Extraction() if command(event.raw_text) else
+                    extraction = (Extraction() if command(event.raw_text) or smalltalk_reply(event.raw_text) else
                                   await extract_message(ai, event.raw_text, draft_for(event.chat_id)))
                     reply = process_message(event.chat_id, event.id, event.raw_text,
                                             getattr(sender, 'username', None), extraction)

@@ -10,7 +10,7 @@ classified by Gemini; order handling and forwarding are controlled by Python.
 - Reads the sender's actual Telegram username; uses their Telegram ID/contact link if absent.
 - Availability, selection, catalog and price questions receive https://t.me/parfum_on_raspiv.
 - Answers customer questions without restarting the order checklist or losing saved details. Payment alternatives always receive the cash-only policy. Delivery-time questions receive the usual schedule. Pickup and delivery fees require seller clarification. Order-status answers use the actual forwarding queue state.
-- Every reply states cash-only payment and deliveries usually at 16:00 and 20:00.
+- Payment and delivery notices appear in the confirmation summary or when answering the relevant question. Other replies stay brief and conversational; greetings and thanks do not repeat the order summary or use a Gemini API call.
   The seller must agree on the exact time; availability and prices are never invented.
 - Shows a full summary and names @Nikolay_Vasilenk0 as the recipient of the order details.
 - Queues an order only after the customer explicitly confirms that summary.
