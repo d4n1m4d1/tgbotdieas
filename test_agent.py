@@ -529,6 +529,24 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn('продолжил работу с клиентом 101', manager.replies[0])
         asyncio.run(scenario())
 
+    def test_group_route_disclosed_in_customer_summary(self):
+        from unittest.mock import patch
+        with patch.object(agent, 'ORDER_DESTINATION', '-5001096471'):
+            summary = self.full_order()
+        self.assertIn('в группу «Бешпармак и кумыс»', summary)
+
+    def test_order_group_and_operator_routing_are_separate(self):
+        self.full_order()
+        self.message(2, 'Подтверждаю')
+        self.handoff(start=3, chat=202)
+        requests = []
+        async def transport(request):
+            requests.append(request)
+        asyncio.run(agent.deliver_one(transport, 'order-group', 'operator-account'))
+        asyncio.run(agent.deliver_one(transport, 'order-group', 'operator-account'))
+        self.assertEqual(requests[0].peer, 'order-group')
+        self.assertEqual(requests[1].peer, 'operator-account')
+
     def test_retry_keeps_telegram_deduplication_id(self):
         self.full_order()
         self.message(2, 'Подтверждаю')
@@ -555,4 +573,3 @@ class WorkflowTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
-

@@ -18,14 +18,19 @@ from google.genai import types
 from pydantic import BaseModel, Field
 from telethon import Button, TelegramClient, events, functions
 from telethon.sessions import StringSession
+from telethon.tl.types import Channel as TelegramChannel, Chat as TelegramChat
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
 GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite')
 DB_DIR = Path(os.getenv('DB_DIR') or BASE_DIR)
-DB_PATH = str(DB_DIR / 'parsed_logs.db')
+DB_FILENAME = os.getenv('DB_FILENAME', 'parsed_logs.db')
+if Path(DB_FILENAME).name != DB_FILENAME:
+    raise SystemExit('DB_FILENAME must be a filename, not a path.')
+DB_PATH = str(DB_DIR / DB_FILENAME)
 CATALOG_URL = 'https://t.me/parfum_on_raspiv'
 ORDER_RECIPIENT = 'Nikolay_Vasilenk0'
+ORDER_DESTINATION = os.getenv('ORDER_DESTINATION')
 TERMS = 'Оплата только наличными. Доставки обычно в 16:00 и 20:00; точное время согласует продавец.'
 FIELD_LABELS = {
     'address': 'адрес доставки',
@@ -328,8 +333,34 @@ def customer_identity(chat_id, username):
 def summary_reply(details, chat_id, username):
     return ('Всё верно?\n' + details_text(details)
             + '\nTelegram: ' + customer_identity(chat_id, username) + '\n' + TERMS
-            + f'\nЕсли всё правильно, напишите «Подтверждаю» — передам данные @{ORDER_RECIPIENT}.'
+            + f'\nЕсли всё правильно, напишите «Подтверждаю» — передам данные {order_destination_label()}.'
             + '\nЕсли нужно что-то изменить, просто напишите. Отмена: /cancel.')
+
+
+def order_destination_label():
+    return 'в группу «Бешпармак и кумыс»' if ORDER_DESTINATION else f'@{ORDER_RECIPIENT}'
+
+
+async def resolve_order_destination(tg, seller):
+    if not ORDER_DESTINATION:
+        return await tg.get_input_entity(seller)
+    reference = int(ORDER_DESTINATION) if ORDER_DESTINATION.lstrip('-').isdigit() else ORDER_DESTINATION
+    try:
+        entity = await tg.get_entity(reference)
+    except ValueError:
+        entity = None
+        async for dialog in tg.iter_dialogs():
+            if dialog.id == reference:
+                entity = dialog.entity
+                break
+        if entity is None:
+            raise SystemExit('Configured order group is not accessible to this Telegram account.')
+    if not (isinstance(entity, TelegramChat) or
+            isinstance(entity, TelegramChannel) and getattr(entity, 'megagroup', False)):
+        raise SystemExit('ORDER_DESTINATION must identify a Telegram group, not a user or broadcast channel.')
+    if getattr(entity, 'left', False) or getattr(entity, 'kicked', False):
+        raise SystemExit('This Telegram account is not a member of the configured order group.')
+    return await tg.get_input_entity(entity)
 
 
 def request_details(missing):
@@ -539,7 +570,7 @@ async def extract_message(ai, text, draft):
     return Extraction.model_validate_json(result.text)
 
 
-async def deliver_one(tg, recipient):
+async def deliver_one(tg, recipient, operator_recipient=None):
     if automation_state()[0]:
         return False
     with connection() as db:
@@ -553,7 +584,8 @@ async def deliver_one(tg, recipient):
     try:
         # Persist Telegram's deduplication ID across retries and process restarts.
         await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
-            peer=recipient, message=f'{"Оператор" if kind == "operator" else "Заказ"} #{order_id}\n{payload}',
+            peer=operator_recipient if kind == 'operator' and operator_recipient is not None else recipient,
+            message=f'{"Оператор" if kind == "operator" else "Заказ"} #{order_id}\n{payload}',
             random_id=random_id, no_webpage=True)), timeout=30)
         with connection() as db, db:
             db.execute('UPDATE perfume_outbox SET sent=1 WHERE id=?', (order_id,))
@@ -632,11 +664,12 @@ async def deliver_control_notice(token, seller_id, send=send_control_card, admin
     return True
 
 
-async def outbox_worker(tg, recipient, automation_lock, control_token=None, seller_id=None, admin_ids=None):
+async def outbox_worker(tg, recipient, automation_lock, control_token=None, seller_id=None, admin_ids=None,
+                        operator_recipient=None):
     while True:
         try:
             async with automation_lock:
-                worked = await deliver_one(tg, recipient)
+                worked = await deliver_one(tg, recipient, operator_recipient)
             if control_token:
                 worked = await deliver_control_notice(control_token, seller_id, admin_ids=admin_ids) or worked
         except Exception as exc:
@@ -673,11 +706,14 @@ async def main():
         seller = await tg.get_entity(ORDER_RECIPIENT)
         if getattr(seller, 'bot', False) or not hasattr(seller, 'first_name'):
             raise SystemExit('Order recipient must be a Telegram user account.')
-        recipient = await tg.get_input_entity(seller)
+        operator_recipient = await tg.get_input_entity(seller)
+        recipient = await resolve_order_destination(tg, seller)
         control_token = os.getenv('CONTROL_BOT_TOKEN')
         if control_token:
             owner = await tg.get_me()
             control_admin_ids = {owner.id, seller.id}
+            control_admin_ids.update(int(value.strip()) for value in os.getenv('CONTROL_ADMIN_IDS', '').split(',')
+                                     if value.strip().isdigit())
             try:
                 manager = await tg.get_entity('temple_manager')
                 if not getattr(manager, 'bot', False) and hasattr(manager, 'first_name'):
@@ -738,7 +774,9 @@ async def main():
             except Exception as exc:
                 print('[Error] Message processing failed: ' + type(exc).__name__, flush=True)
 
-        worker = asyncio.create_task(outbox_worker(tg, recipient, automation_lock, control_token, seller.id, control_admin_ids))
+        worker = asyncio.create_task(outbox_worker(tg, recipient, automation_lock, control_token, seller.id,
+                                                   control_admin_ids, operator_recipient))
+        print('[Order destination] ' + order_destination_label(), flush=True)
         print(f'Perfume sales agent running with {GEMINI_MODEL}; cash only; delivery usually 16:00 and 20:00.', flush=True)
         await tg.run_until_disconnected()
     finally:

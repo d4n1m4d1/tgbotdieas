@@ -118,3 +118,7 @@ record for each admin, so one person who has not started the bot cannot block ot
 Existing active pauses automatically receive delivery records for newly added admins.
 Each admin must press Start in the control bot before Telegram permits direct
 notifications to that account. Telegram errors are logged as safe reason codes.
+
+## Nikolay account
+
+Orders use ORDER_DESTINATION=-5001096471 (Бешпармак и кумыс). Operator notices remain directed to Nikolay. DB_FILENAME=parsed_logs_nikolay.db isolates the new account's conversations. CONTROL_ADMIN_IDS preserves additional administrators as comma-separated numeric IDs. TG_SESSION must belong to Nikolay and must remain secret.
