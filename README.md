@@ -76,7 +76,7 @@ Do not run the local account session while the Railway instance is running.
 
 railway.json supplies `python -u agent.py`. Attach a volume at /data and set:
 TG_API_ID, TG_API_HASH, TG_SESSION, GOOGLE_API_KEY, DB_DIR=/data,
-GEMINI_MODEL=gemini-3.5-flash-lite and PYTHONUNBUFFERED=1.
+GEMINI_MODEL=gemini-3.8-flash and PYTHONUNBUFFERED=1.
 Use one replica. No public domain is needed. Existing parsed_logs are retained;
 new draft/outbox tables are created automatically. Startup resolves the fixed
 order recipient and fails visibly if the account cannot be found.

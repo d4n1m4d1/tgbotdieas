@@ -145,6 +145,40 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('Какой адрес?', second)
         self.assertNotIn(agent.DELIVERY_FEE_NOTE, second)
 
+    def test_slot_last_even_if_ai_asks_early(self):
+        reply = self.message(1, 'вака', model='Waka', ask_for=['flavor'],
+                             follow_up='Днём или вечером?')
+        self.assertNotIn('вечером', reply)
+        self.assertNotIn(agent.DELIVERY_CHOICE, reply)
+        reply = self.message(2, 'манго', flavor='манго', ask_for=['delivery_slot'],
+                             follow_up='Когда доставить?')
+        self.assertNotIn('Когда', reply)
+        self.assertNotIn(agent.DELIVERY_CHOICE, reply)
+        reply = self.message(3, 'адрес и номер', address='Сыганак 13', phone='87000000000')
+        self.assertEqual(reply, agent.DELIVERY_CHOICE)
+
+    def test_catalog_context_and_filtered_options(self):
+        prices = {'Waka 20000': '15000', 'Waka 25000': '16000'}
+        ai = self.fake_ai(dict(action='catalog', suggestions=['Waka 25000', 'Fake', 'Waka 20000']))
+        parsed = asyncio.run(agent.extract_message(ai, 'какие ваки?', {}, prices))
+        self.assertEqual(json.loads(ai.calls[0]['contents'])['catalog'], prices)
+        reply = agent.process_message(101, 1, 'какие ваки?', 'customer', parsed, prices)
+        self.assertNotIn('Fake', reply)
+        self.assertEqual(agent.draft_for(101), {})
+        self.assertEqual(agent.last_options(101, prices), ['• Waka 25000 — 16000 тг', '• Waka 20000 — 15000 тг'])
+        self.assertEqual(agent.last_options(102, prices), [])
+
+    def test_nearby_capacity_is_only_a_suggestion(self):
+        prices = {'Waka 20000': '15000'}
+        parsed = agent.Extraction(action='order', model='вака 25к', suggestions=['Waka 20000'])
+        result, _, rejected = asyncio.run(agent.resolve_order_model(
+            self.fake_ai({'model': 'Waka 20000'}), 'вака 25к', 101, parsed, prices))
+        reply = agent.process_message(101, 1, 'вака 25к', 'customer', result, prices, rejected)
+        self.assertIn('Waka 20000', reply)
+        self.assertNotIn('model', agent.draft_for(101))
+        self.assertNotIn(agent.DELIVERY_CHOICE, reply)
+        self.assertIsNone(agent.price_for('Unknown 20000', prices))
+
     def test_collect_across_messages_and_restart(self):
         reply = self.message(1, 'Хочу Elf Bar 600', action='order', model='Elf Bar 600')
         self.assertIn('адрес', reply)
@@ -256,7 +290,7 @@ class WorkflowTests(unittest.TestCase):
                              address='Тестовая 3', phone='+77000000000')
         self.assertIn('(модель)', reply)
         self.assertIn('вкус', reply)
-        self.assertIn(agent.DELIVERY_CHOICE, reply)
+        self.assertNotIn(agent.DELIVERY_CHOICE, reply)
 
     def test_old_stuck_draft_recovers_without_starting_over(self):
         import json
