@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import tempfile
 import unittest
 
+import httpx
 import agent
 
 CATALOG_POST_TEXT = """Temple Shop
@@ -91,11 +92,10 @@ class WorkflowTests(unittest.TestCase):
             def __init__(self, result):
                 self.result = result
                 self.calls = []
-                self.aio = SimpleNamespace(models=SimpleNamespace(generate_content=self.generate))
 
             async def generate(self, **kwargs):
                 self.calls.append(kwargs)
-                return SimpleNamespace(text=json.dumps(self.result, ensure_ascii=False))
+                return kwargs['response_schema'].model_validate(self.result)
         return AI(answer)
 
     def full_order(self, number=1, username='customer', chat=101, prices=None):
@@ -112,7 +112,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.rows('perfume_outbox'), [])
         self.assertEqual(self.rows('perfume_drafts'), [])
 
-    def test_gemini_separate_messages_to_confirmed_order(self):
+    def test_glm_separate_messages_to_confirmed_order(self):
         steps = [
             ('Сыганак 13', dict(address='Сыганак 13', ask_for=['model'], follow_up='Какую модель выбрали?')),
             ('+7 700 123 45 67', dict(phone='77000000000')),
@@ -833,13 +833,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('Не нашёл модель «вака 15к»', reply)
         self.assertEqual(agent.draft_for(101), {'flavor': 'манго', 'address': 'сыганак 13'})
 
-    def test_gemini_outage_does_not_reject_model(self):
+    def test_glm_outage_does_not_reject_model(self):
         class BrokenAI:
             def __init__(self):
-                self.aio = SimpleNamespace(models=SimpleNamespace(generate_content=self.generate))
+                pass
 
             async def generate(self, **kwargs):
-                raise ConnectionError('synthetic Gemini failure')
+                raise ConnectionError('synthetic GLM failure')
 
         prices = agent.parse_catalog_prices(CATALOG_POST_TEXT)
         extraction = agent.Extraction(action='order', model='вака 15к')
@@ -847,22 +847,54 @@ class WorkflowTests(unittest.TestCase):
             BrokenAI(), 'вака 15к', 101, extraction, prices))
         self.assertEqual((resolved.model, rejected), ('вака 15к', None))
 
-    def test_server_error_is_retried(self):
+    def test_openrouter_retry_and_history(self):
         calls = []
 
-        async def generate(**kwargs):
-            calls.append(1)
-            if len(calls) < 3:
-                raise agent.errors.ServerError(503, {'error': {'message': 'busy'}})
-            return 'ok'
+        def respond(request):
+            self.assertEqual(request.headers['authorization'], 'Bearer test-only')
+            body = json.loads(request.content)
+            calls.append(body)
+            if len(calls) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={'choices': [{'message': {
+                'content': json.dumps({'action': 'other', 'answer': 'И вам спасибо!'})}}]})
 
-        ai = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
-        delays, agent.GEMINI_RETRY_DELAYS = agent.GEMINI_RETRY_DELAYS, (0, 0)
+        async def run():
+            ai = agent.OpenRouter('test-only', transport=httpx.MockTransport(respond))
+            try:
+                return await agent.extract_message(ai, 'Спасибо', {}, history=agent.recent_turns(101))
+            finally:
+                await ai.client.aclose()
+
+        self.message(1, 'Вака', action='order', model='Вака')
+        self.message(2, 'Другое', chat=102)
+        with agent.connection() as db, db:
+            db.execute('UPDATE parsed_logs SET replied=1')
+        delays, agent.OPENROUTER_RETRY_DELAYS = agent.OPENROUTER_RETRY_DELAYS, (0,)
         try:
-            self.assertEqual(asyncio.run(agent.generate_with_retry(ai, 5)), 'ok')
+            parsed = asyncio.run(run())
         finally:
-            agent.GEMINI_RETRY_DELAYS = delays
-        self.assertEqual(len(calls), 3)
+            agent.OPENROUTER_RETRY_DELAYS = delays
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]['model'], agent.OPENROUTER_MODEL)
+        history = json.loads(calls[0]['messages'][1]['content'])['recent_turns']
+        self.assertEqual([turn['customer'] for turn in history], ['Вака'])
+        reply = agent.process_message(101, 3, 'Спасибо', None, parsed)
+        self.assertEqual(reply, 'И вам спасибо!')
+        self.assertEqual(agent.draft_for(101), {'model': 'Вака'})
+
+    def test_natural_follow_up_with_product_number_or_period(self):
+        for prompt in ('Waka 20000 с манго. Куда доставить?', 'Пришлите адрес, пожалуйста.'):
+            parsed = agent.Extraction(ask_for=['address'], follow_up=prompt)
+            self.assertEqual(agent.request_details([agent.FIELD_LABELS['address']], parsed), prompt)
+
+    def test_contextual_match_needs_no_second_call(self):
+        parsed = agent.Extraction(action='order', model='вака двадцатка', matched_model='Waka 20000')
+        ai = self.fake_ai({})
+        result, _, _ = asyncio.run(agent.resolve_order_model(
+            ai, 'вака двадцатка', 101, parsed, {'Waka 20000': '15000'}))
+        self.assertEqual(result.model, 'Waka 20000')
+        self.assertEqual(ai.calls, [])
 
     def test_exact_name_beats_longer_variant(self):
         prices = {'Waka 10000': '100', 'Waka 10000 Pro': '200'}

@@ -1,7 +1,7 @@
 # Telegram одноразки sales assistant
 
 A Telethon assistant for a personal Telegram account. Incoming text DMs are
-classified by Gemini; order handling and forwarding are controlled by Python.
+interpreted and answered by GLM 5.3 via OpenRouter; order handling and forwarding are controlled by Python.
 
 ## Customer flow
 
@@ -32,7 +32,7 @@ classified by Gemini; order handling and forwarding are controlled by Python.
 ```
 
 Pickup questions state that only delivery is available; delivery costs +1000 on top of the item price. Order-status answers use the actual forwarding queue state.
-- Payment and delivery notices appear in the confirmation summary or when answering the relevant question. Other replies stay brief and conversational; greetings and thanks do not repeat the order summary or use a Gemini API call.
+- Payment and delivery notices appear in the confirmation summary or when answering the relevant question. Other replies stay brief and conversational; greetings and thanks do not repeat the order summary.
   The manager must agree on the exact time; availability and prices are never invented.
 - Shows a full summary saying the data will be passed to the operator; confirmed orders are routed to the manager/operator (Telegram ID 7478448003) or the configured order group.
 - Queues an order only after the customer explicitly confirms that summary.
@@ -44,10 +44,10 @@ Prices are read from post 8 of https://t.me/TempleSmok/8 via Telethon at startup
 refreshed every 5 minutes (and before processing messages when stale), so price edits
 in the channel are picked up automatically. Model matching handles Russian/Latin
 spelling and shorthand such as «вака 20к»; no price is invented for unknown models.
-Gemini matches every ordered model that is not an exact catalog name (cached per catalog
+GLM matches every ordered model that is not an exact catalog name (cached per catalog
 revision). The order then uses the catalog name. If nothing matches, or several entries fit,
-the customer is asked to clarify the model. If Gemini is unavailable, the customer's wording
-is kept. Temporary Gemini server errors are retried; if message parsing still fails, the
+the customer is asked to clarify the model. If GLM is unavailable, the customer's wording
+is kept. Temporary GLM server errors are retried; if message parsing still fails, the
 customer is asked to resend. The forwarded final price and the summary total are the
 catalog price plus 1000 for delivery.
 When the customer has no username, the Клиент line contains their `tg://user?id=...`
@@ -66,7 +66,7 @@ Use Python 3.12+:
     Copy-Item .env.example .env
 
 Set TG_API_ID and TG_API_HASH from https://my.telegram.org/apps in ignored .env.
-Set GOOGLE_API_KEY (or GEMINI_API_KEY) through .env or the process environment.
+Inject OPENROUTER_API_KEY into the bot process from your secret manager. The bot sends the current message, draft, catalog and up to six recent exchanges from that chat to OpenRouter. Confirmations and cancellations are handled locally.
 Run `.venv\Scripts\python setup_session.py` interactively for the initial phone,
 code and 2FA login. It saves TG_SESSION to ignored .env without printing it.
 Run locally with `.venv\Scripts\python agent.py`.
@@ -75,8 +75,8 @@ Do not run the local account session while the Railway instance is running.
 ## Railway
 
 railway.json supplies `python -u agent.py`. Attach a volume at /data and set:
-TG_API_ID, TG_API_HASH, TG_SESSION, GOOGLE_API_KEY, DB_DIR=/data,
-GEMINI_MODEL=gemini-3.8-flash and PYTHONUNBUFFERED=1.
+TG_API_ID, TG_API_HASH, TG_SESSION, OPENROUTER_API_KEY, DB_DIR=/data,
+OPENROUTER_MODEL=z-ai/glm-5.3 and PYTHONUNBUFFERED=1.
 Use one replica. No public domain is needed. Existing parsed_logs are retained;
 new draft/outbox tables are created automatically. Startup resolves the fixed
 order recipient and fails visibly if the account cannot be found.
@@ -88,7 +88,7 @@ order recipient and fails visibly if the account cannot be found.
 Tests use temporary SQLite files and a simulated Telegram transport. They send no
 real Telegram messages. A crash between replying and marking a message replied
 may duplicate a customer acknowledgement; order notification retries retain their
-Telegram deduplication ID. Failed Gemini calls are logged by exception type and
+Telegram deduplication ID. Failed GLM calls are logged by exception type and
 wait for a new customer message rather than automatically repeating an API call.
 
 Before committing, verify .env, session and database files are ignored. Never
