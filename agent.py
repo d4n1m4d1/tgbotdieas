@@ -198,6 +198,8 @@ def init_db():
             cancel_random_id INTEGER NOT NULL UNIQUE, cancel_sent INTEGER NOT NULL DEFAULT 0,
             cancel_message_id INTEGER, ack_message_id INTEGER,
             original_deleted INTEGER NOT NULL DEFAULT 0)''')
+        if 'target_message_id' not in {row[1] for row in db.execute('PRAGMA table_info(order_replacements)')}:
+            db.execute('ALTER TABLE order_replacements ADD COLUMN target_message_id INTEGER')
         if 'parent_outbox_id' not in {row[1] for row in db.execute('PRAGMA table_info(order_update_jobs)')}:
             db.execute('ALTER TABLE order_update_jobs ADD COLUMN parent_outbox_id INTEGER')
         db.execute('''UPDATE order_update_jobs SET parent_outbox_id=(
@@ -1593,13 +1595,14 @@ def group_peer_key(recipient):
         return str(recipient)
 
 
-def sent_message_id(result, random_id):
+def sent_message_id(result, random_id, payload=None):
     for update in getattr(result, 'updates', []):
         if getattr(update, 'random_id', None) == random_id:
             return getattr(update, 'id', None)
     for update in getattr(result, 'updates', []):
         message = getattr(update, 'message', None)
-        if message is not None and getattr(message, 'out', False):
+        if (message is not None and getattr(message, 'out', False) and payload is not None
+                and getattr(message, 'message', None) == payload):
             return getattr(message, 'id', None)
     return getattr(result, 'id', None)
 
@@ -1662,10 +1665,25 @@ async def confirm_accounting_cancellation(tg, recipient, replacement_id, target,
         with connection() as db, db:
             db.execute('UPDATE order_replacements SET cancel_message_id=? WHERE outbox_id=?',
                        (cancel_id, replacement_id))
-    acknowledgements = [m for m in messages if m.id > cancel_id
-        and getattr(m, 'sender_id', None) == accountant.id
-        and 'заказ убран из выручки' in (getattr(m, 'raw_text', '') or '').casefold()
-        and reply_message_id(m) in {target, cancel_id}]
+    acknowledgements = []
+    for message in messages:
+        if message.id <= cancel_id or getattr(message, 'sender_id', None) != accountant.id:
+            continue
+        response = (getattr(message, 'raw_text', '') or '').casefold().strip().strip('✅.! ')
+        if response not in {'заказ убран из выручки', 'это сообщение и так не учтено'}:
+            continue
+        reply = reply_message_id(message)
+        if reply in {target, cancel_id}:
+            acknowledgements.append(message)
+        elif reply is None:
+            # The real accounting bot sends unthreaded confirmations. Associate one
+            # only with the immediately preceding cancellation command, including
+            # other people's commands so a manual cancellation cannot be confused.
+            commands = [m for m in messages if m.id < message.id
+                        and (getattr(m, 'raw_text', '') or '').strip().split('@')[0] == '/отмена']
+            previous = max(commands, key=lambda m: m.id, default=None)
+            if previous is not None and previous.id == cancel_id and reply_message_id(previous) == target:
+                acknowledgements.append(message)
     if not acknowledgements:
         raise AccountingAcknowledgementPending()
     ack_id = min(m.id for m in acknowledgements)
@@ -1697,25 +1715,27 @@ async def deliver_one(tg, recipient, operator_recipient=None):
     try:
         with connection() as db:
             replacement = db.execute('''SELECT supersedes_outbox_id, cancel_random_id, cancel_sent,
-                cancel_message_id, ack_message_id, original_deleted
+                cancel_message_id, ack_message_id, original_deleted, target_message_id
                 FROM order_replacements WHERE outbox_id=?''', (order_id,)).fetchone()
         if replacement:
-            target = await asyncio.wait_for(cancellation_target(tg, recipient, replacement[0]), timeout=30)
+            if replacement[0] == order_id:
+                raise RuntimeError('Replacement cannot supersede itself')
+            target = replacement[6]
+            if target is None:
+                target = await asyncio.wait_for(cancellation_target(tg, recipient, replacement[0]), timeout=30)
+                with connection() as db, db:
+                    db.execute('UPDATE order_replacements SET target_message_id=? WHERE outbox_id=?', (target, order_id))
             cancel_id = replacement[3]
             if not replacement[2]:
                 cancel_result = await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
                     peer=recipient, message='/отмена', random_id=replacement[1],
                     reply_to=InputReplyToMessage(reply_to_msg_id=target), no_webpage=True)), timeout=30)
-                cancel_id = sent_message_id(cancel_result, replacement[1])
+                cancel_id = sent_message_id(cancel_result, replacement[1], '/отмена')
                 with connection() as db, db:
                     db.execute('''UPDATE order_replacements SET cancel_sent=1, cancel_message_id=?
                         WHERE outbox_id=?''', (cancel_id, order_id))
             if not replacement[4]:
                 await asyncio.wait_for(confirm_accounting_cancellation(tg, recipient, order_id, target, cancel_id), timeout=30)
-            if not replacement[5]:
-                await asyncio.wait_for(tg.delete_messages(recipient, [target], revoke=True), timeout=30)
-                with connection() as db, db:
-                    db.execute('UPDATE order_replacements SET original_deleted=1 WHERE outbox_id=?', (order_id,))
         if kind == 'operator' and operator_recipient is not None and operator_recipient != recipient:
             with connection() as db, db:
                 db.execute('INSERT OR IGNORE INTO operator_group_delivery (outbox_id, random_id) VALUES (?, ?)',
@@ -1729,15 +1749,31 @@ async def deliver_one(tg, recipient, operator_recipient=None):
                 with connection() as db, db:
                     db.execute('UPDATE operator_group_delivery SET sent=1 WHERE outbox_id=?', (order_id,))
         # Persist Telegram's deduplication ID across retries and process restarts.
-        result = await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
-            peer=operator_recipient if kind == 'operator' and operator_recipient is not None else recipient,
-            message=payload,
-            random_id=random_id, no_webpage=True)), timeout=30)
+        with connection() as db:
+            sent_receipt = db.execute('SELECT message_id, peer_key FROM group_message_receipts WHERE outbox_id=?',
+                                      (order_id,)).fetchone() if replacement else None
+        if sent_receipt:
+            if sent_receipt[1] != group_peer_key(recipient):
+                raise RuntimeError('Replacement destination changed')
+            telegram_id = sent_receipt[0]
+        else:
+            result = await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
+                peer=operator_recipient if kind == 'operator' and operator_recipient is not None else recipient,
+                message=payload, random_id=random_id, no_webpage=True)), timeout=30)
+            telegram_id = sent_message_id(result, random_id, payload)
+            with connection() as db, db:
+                if telegram_id and kind in {'order', 'amendment'}:
+                    db.execute('INSERT OR REPLACE INTO group_message_receipts VALUES (?, ?, ?)',
+                               (order_id, telegram_id, group_peer_key(recipient)))
+        if replacement and not replacement[5]:
+            # Never remove anything until the complete new order has a distinct,
+            # persisted Telegram ID. The deletion target is pinned before cancellation.
+            if telegram_id is None or telegram_id <= target or (cancel_id and target >= cancel_id):
+                raise RuntimeError('Unsafe replacement deletion target')
+            await asyncio.wait_for(tg.delete_messages(recipient, [target], revoke=True), timeout=30)
+            with connection() as db, db:
+                db.execute('UPDATE order_replacements SET original_deleted=1 WHERE outbox_id=?', (order_id,))
         with connection() as db, db:
-            telegram_id = sent_message_id(result, random_id)
-            if telegram_id and kind in {'order', 'amendment'}:
-                db.execute('INSERT OR REPLACE INTO group_message_receipts VALUES (?, ?, ?)',
-                           (order_id, telegram_id, group_peer_key(recipient)))
             db.execute('UPDATE perfume_outbox SET sent=1 WHERE id=?', (order_id,))
         print(f'[{"Operator notified" if kind == "operator" else "Order forwarded"}] #{order_id}', flush=True)
     except AccountingAcknowledgementPending:

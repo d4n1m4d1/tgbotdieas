@@ -14,6 +14,7 @@ class GroupTransport:
         self.requests = []
         self.actions = []
         self.fail_replacement = False
+        self.fail_delete = False
         self.next_id = 1000
 
     def add(self, text, sender=77, reply=None, outgoing=False):
@@ -44,6 +45,9 @@ class GroupTransport:
             yield message
 
     async def delete_messages(self, recipient, ids, revoke):
+        if self.fail_delete:
+            self.fail_delete = False
+            raise ConnectionError('synthetic delete failure')
         self.actions.append(('delete', list(ids)))
         self.history = [m for m in self.history if m.id not in ids]
 
@@ -79,14 +83,15 @@ class GroupCancellationTests(unittest.TestCase):
         cancel = self.transport.requests[1]
         self.assertEqual(cancel.message, '/отмена')
         self.assertEqual(cancel.reply_to.reply_to_msg_id, self.original)
-        self.assertEqual(self.transport.actions[2], ('delete', [self.original]))
+        self.assertEqual(self.transport.actions[3], ('delete', [self.original]))
+        self.assertEqual(self.transport.actions[2][0], 'send')
         replacement = self.transport.requests[-1].message
         self.assertIn('Адрес : Тестовая улица, 1', replacement)
         self.assertIn('Номер : +7 700 000 00 00', replacement)
         self.assertIn('Модель : Waka solo 2500', replacement)
         self.assertIn('Вкус : манго', replacement)
         self.assertTrue(replacement.endswith('\n\n6000'))
-        self.assertEqual(self.rows('order_replacements')[0][-1], 1)
+        self.assertEqual(self.rows('order_replacements')[0][6], 1)
 
     def test_waits_and_rejects_spoof_unrelated_and_old_acknowledgements(self):
         self.start(auto_ack=False)
@@ -95,6 +100,7 @@ class GroupCancellationTests(unittest.TestCase):
         cancel_id = self.rows('order_replacements')[0][4]
         self.transport.add('Заказ убран из выручки', sender=88, reply=cancel_id)
         self.transport.add('Заказ убран из выручки', sender=77, reply=999)
+        self.transport.add('/отмена', sender=88, reply=999)
         self.transport.add('Заказ убран из выручки', sender=77)
         self.deliver()
         self.assertEqual(len(self.transport.requests), 2)
@@ -115,6 +121,64 @@ class GroupCancellationTests(unittest.TestCase):
         self.assertEqual(sum(a[0] == 'delete' for a in self.transport.actions), 1)
         self.assertEqual(self.transport.requests[-1].random_id, self.transport.requests[-2].random_id)
         self.assertEqual(self.rows('perfume_outbox')[-1][5], 1)
+
+    def test_unthreaded_real_bot_acknowledgement_unblocks_replacement(self):
+        self.start(auto_ack=False)
+        self.change_model()
+        self.deliver()
+        self.transport.add('Заказ убран из выручки')
+        self.deliver()
+        self.assertTrue(self.transport.requests[-1].message.endswith('\n\n6000'))
+        self.assertTrue(any(a == ('delete', [self.original]) for a in self.transport.actions))
+        new_id = self.rows('group_message_receipts')[-1][1]
+        self.assertIn(new_id, [m.id for m in self.transport.history])
+
+    def test_already_removed_after_manual_cancellation_is_recoverable(self):
+        self.start(auto_ack=False)
+        self.transport.add('/отмена', sender=88, reply=self.original)
+        self.transport.add('Заказ убран из выручки')
+        self.change_model()
+        self.deliver()
+        self.assertEqual(len(self.transport.requests), 2)
+        self.transport.add('Это сообщение и так не учтено')
+        self.deliver()
+        self.assertTrue(self.transport.requests[-1].message.endswith('\n\n6000'))
+
+    def test_delete_retry_never_resends_or_removes_new_order(self):
+        self.start()
+        self.change_model()
+        self.transport.fail_delete = True
+        self.deliver()
+        self.assertEqual(self.rows('perfume_outbox')[-1][5], 0)
+        new_id = self.rows('group_message_receipts')[-1][1]
+        agent.init_db()
+        count = len(self.transport.requests)
+        self.deliver()
+        self.assertEqual(len(self.transport.requests), count)
+        self.assertEqual(self.transport.actions[-1], ('delete', [self.original]))
+        self.assertIn(new_id, [m.id for m in self.transport.history])
+        self.assertEqual(self.rows('perfume_outbox')[-1][5], 1)
+
+    def test_deletion_target_is_pinned_before_cancel(self):
+        self.start(auto_ack=False)
+        self.change_model()
+        self.deliver()
+        self.assertEqual(self.rows('order_replacements')[0][7], self.original)
+        with agent.connection() as db, db:
+            db.execute('UPDATE group_message_receipts SET message_id=99999 WHERE outbox_id=1')
+        self.transport.add('Заказ убран из выручки')
+        self.deliver()
+        self.assertEqual(self.transport.actions[-1], ('delete', [self.original]))
+
+    def test_send_failure_keeps_old_message_until_replacement_succeeds(self):
+        self.start()
+        self.change_model()
+        self.transport.fail_replacement = True
+        self.deliver()
+        self.assertFalse(any(a[0] == 'delete' for a in self.transport.actions))
+        self.assertIn(self.original, [m.id for m in self.transport.history])
+        self.deliver()
+        self.assertEqual(self.transport.actions[-1], ('delete', [self.original]))
 
     def test_second_price_change_cancels_latest_replacement(self):
         self.start()

@@ -190,8 +190,8 @@ remain available so queued group messages can finish sending. Order numbers are 
 Confirmed total changes queue a full replacement with address, phone, basket and the bare
 numeric amount on the final line. The sender first replies /отмена to the previous priced
 message, then waits for Заказ убран из выручки from @templemoney_bot, linked by reply to
-that order or cancellation. It verifies the bot identity and message link before deleting
-the old order message. Only then does it send the full replacement. Cancellation, bot
+that order or cancellation, or correlated to its preceding cancellation command.
+It sends and saves the full replacement before deleting the pinned old order. Cancellation, bot
 acknowledgement, deletion and replacement progress survive retries and restarts. A later
 price change targets the latest priced version. Unsent orders are updated in place.
 Historical messages without saved Telegram IDs require a unique exact outgoing match in
@@ -200,3 +200,12 @@ leave the old message intact and keep the replacement queued.
 
 Edit sessions remember both the selected confirmed order and the field being changed,
 so replies such as Последний, Адрес and the new address continue the same amendment.
+
+
+Accounting confirmations may be unthreaded. They must come from the verified bot and
+follow this exact cancellation as the most recent cancellation command in group history.
+The bot also handles Это сообщение и так не учтено for idempotent/manual cancellation
+recovery. The old message ID is pinned before cancellation. After acknowledgement the
+complete replacement is sent and its Telegram ID saved BEFORE deleting the old message.
+A deletion retry reuses the saved new message rather than sending it again. The new
+message can never be the deletion target. Existing queued replacements resume on upgrade.
