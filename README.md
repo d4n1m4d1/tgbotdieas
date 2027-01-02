@@ -7,7 +7,7 @@ interpreted and answered by GLM 5.3 via OpenRouter; order handling and forwardin
 
 - Identifies itself as an automated одноразки sales consultant.
 - Collects several products, flavors and quantities in one basket across messages. Customers can add, edit or remove items. Every item needs a model and flavor.
-- Collects address and phone before asking for delivery time. At and after 16:00 Almaty time (GMT+5), daytime delivery is unavailable, including when confirming a draft started earlier. The customer must choose evening delivery.
+- Collects address and phone before asking for delivery time. The bot explains that 16:00 and 21:00 are courier departure times. From 21:20 Almaty time (GMT+5), it offers tomorrow's daytime or evening departure. Draft and conversational context are retained for 30 hours.
 - Reads the sender's actual Telegram username; uses their Telegram ID/contact link if absent.
 - Availability, selection, catalog and price questions receive https://t.me/TempleSmok/8.
 - Confirmed orders are forwarded in this exact form (catalog price + 1000 for delivery; omitted if the model is not listed):
@@ -26,7 +26,7 @@ interpreted and answered by GLM 5.3 via OpenRouter; order handling and forwardin
 - Calculates the total as the sum of catalog price × quantity for each item, plus 1000 for delivery once per order. The summary and group notification include every item and the full total. Unknown prices require clarification rather than a partial total.
 - Shows the delivery surcharge at the start and final summary, and when explicitly asked.
 
-- ETA, urgent delivery, deadlines and address changes receive the courier contact @sulikeeee (https://t.me/sulikeeee). Order collection continues. Address changes after confirmation go to the courier without creating a new draft.
+- ETA, urgent delivery, deadlines and address changes receive the courier contact @sulikeeee (https://t.me/sulikeeee). Before dispatch, ETA answers state the selected departure time; after dispatch, the bot points customers to the courier for an arrival estimate. Order collection continues. Address changes after confirmation go to the courier without creating a new draft.
 - Explicit operator handoffs preserve the whole basket. When an administrator resumes the chat, the bot sends the next missing question or a fresh confirmation summary. Paused drafts do not expire during the handoff. Sending the order still requires customer confirmation.
 
 Pickup questions state that only delivery is available; delivery costs +1000 on top of the item price. Order-status answers use the actual forwarding queue state.

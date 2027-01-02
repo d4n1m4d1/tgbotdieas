@@ -534,6 +534,24 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn('@sulikeeee', reply)
                 self.clock_mock.return_value = datetime(2027, 1, 2, 15, 0, tzinfo=agent.SHOP_TIMEZONE)
 
+    def test_delivery_choice_after_2120_offers_tomorrow(self):
+        self.clock_mock.return_value = datetime(2027, 1, 2, 21, 19, tzinfo=agent.SHOP_TIMEZONE)
+        self.assertNotIn('на завтра', agent.delivery_choice().lower())
+        self.clock_mock.return_value = datetime(2027, 1, 2, 21, 20, tzinfo=agent.SHOP_TIMEZONE)
+        choice = agent.delivery_choice()
+        self.assertIn('на завтра, 03.01', choice.lower())
+        self.assertIn('днём: курьер выезжает в 16:00', choice.lower())
+        self.assertIn('вечером: курьер выезжает в 21:00', choice.lower())
+
+    def test_confirmed_delivery_after_2120_is_saved_for_tomorrow(self):
+        self.clock_mock.return_value = datetime(2027, 1, 2, 21, 25, tzinfo=agent.SHOP_TIMEZONE)
+        self.full_order(delivery_slot='Вечерняя (21:00)')
+        self.message(2, 'Подтверждаю')
+        order = self.rows('confirmed_orders')[0]
+        details = json.loads(order[3])
+        self.assertEqual(details['delivery_date'], '2027-01-03')
+        self.assertIn('завтра', agent.order_payload(details, 101, 'customer').lower())
+
     def test_unknown_question_does_not_restart_collection(self):
         self.full_order()
         reply = self.message(2, 'Где можно забрать?', action='question',

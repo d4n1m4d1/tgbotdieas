@@ -33,12 +33,12 @@ class ScopeExpiryTests(unittest.TestCase):
         self.message(5, 'Сыграем в игру', out_of_scope=True)
         self.assertEqual(self.rows('order_edit_drafts'), before)
 
-    def test_order_expires_at_24_hours_from_confirmation(self):
+    def test_order_expires_at_30_hours_from_confirmation(self):
         self.confirmed()
         initial = self.clock_mock.return_value
-        self.clock_mock.return_value = initial + timedelta(hours=23, minutes=59)
+        self.clock_mock.return_value = initial + timedelta(hours=29, minutes=59)
         self.assertEqual(len(agent.remembered_orders(101)['orders']), 1)
-        self.clock_mock.return_value = initial + timedelta(hours=24)
+        self.clock_mock.return_value = initial + timedelta(hours=30)
         self.assertEqual(agent.remembered_orders(101)['orders'], [])
         self.assertEqual(self.rows('confirmed_orders'), [])
         self.assertNotIn('манго', self.message(4, 'Что я заказал?', order_intent='view'))
@@ -52,16 +52,17 @@ class ScopeExpiryTests(unittest.TestCase):
         initial = self.clock_mock.return_value
         self.message(4, 'Поменяй адрес', address='Другой 1', order_intent='amend')
         self.message(5, 'да')
-        self.clock_mock.return_value = initial + timedelta(hours=24)
+        self.clock_mock.return_value = initial + timedelta(hours=30)
         agent.remembered_orders(101)
         self.assertEqual(self.rows('confirmed_orders'), [])
 
     def test_order_number_never_reused_after_expiry(self):
         self.confirmed()
         old_id = self.rows('confirmed_orders')[0][0]
-        self.clock_mock.return_value += timedelta(hours=24)
+        self.clock_mock.return_value += timedelta(hours=30)
         agent.remembered_orders(101)
         agent.init_db()
+        self.clock_mock.return_value = datetime(2027, 1, 3, 15, 0, tzinfo=agent.SHOP_TIMEZONE)
         self.full_order(number=4, prices=self.prices)
         self.message(5, 'да', prices=self.prices)
         self.assertGreater(self.rows('confirmed_orders')[0][0], old_id)
@@ -71,7 +72,7 @@ class ScopeExpiryTests(unittest.TestCase):
         self.message(4, 'Поменяй адрес', address='Другой 1', order_intent='amend')
         with agent.connection() as db, db:
             db.execute('UPDATE parsed_logs SET replied=1')
-        self.clock_mock.return_value += timedelta(hours=24)
+        self.clock_mock.return_value += timedelta(hours=30)
         self.assertEqual(agent.recent_turns(101), [])
         self.assertEqual(self.rows('order_edit_drafts'), [])
 
@@ -79,7 +80,7 @@ class ScopeExpiryTests(unittest.TestCase):
         self.confirmed()
         self.message(4, 'Поменяй адрес', address='Другой 1', order_intent='amend')
         self.message(5, 'да')
-        self.clock_mock.return_value += timedelta(hours=24)
+        self.clock_mock.return_value += timedelta(hours=30)
         sent = []
         async def transport(request):
             sent.append(request.message)
@@ -93,7 +94,7 @@ class ScopeExpiryTests(unittest.TestCase):
         self.message(5, 'да')
         with agent.connection() as db, db:
             db.execute('UPDATE order_update_jobs SET parent_outbox_id=NULL')
-        self.clock_mock.return_value += timedelta(hours=24)
+        self.clock_mock.return_value += timedelta(hours=30)
         agent.init_db()
         self.assertEqual(self.rows('confirmed_orders'), [])
         self.assertEqual(self.rows('order_update_jobs')[0][2], self.rows('perfume_outbox')[0][0])

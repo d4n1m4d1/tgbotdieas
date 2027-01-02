@@ -32,7 +32,9 @@ DB_PATH = str(DB_DIR / DB_FILENAME)
 CATALOG_URL = 'https://t.me/TempleSmok/8'
 ORDER_RECIPIENT = 7478448003
 ORDER_DESTINATION = os.getenv('ORDER_DESTINATION')
-DELIVERY_TIMES = 'Дневная выезжает в 16:00\nВечерняя выезжает в 21:00'
+DELIVERY_TIMES = ('Дневной выезд: курьер отправляется в 16:00.\n'
+                  'Вечерний выезд: курьер отправляется в 21:00.')
+MEMORY_RETENTION_SECONDS = 30 * 60 * 60
 DELIVERY_FEE = 1000
 DELIVERY_FEE_NOTE = f'Доставка: +{DELIVERY_FEE} за весь заказ.'
 DELIVERY_LOCATION = 'Доставка только до подъезда. Если есть шлагбаум — до шлагбаума.'
@@ -45,7 +47,8 @@ FIELD_LABELS = {
     'delivery_slot': 'доставка',
 }
 REQUIRED_FIELDS = ('address', 'phone', 'model', 'flavor', 'delivery_slot')
-DELIVERY_CHOICE = 'Дневная (16:00) или Вечерняя (21:00)?'
+DELIVERY_CHOICE = ('Есть два выезда: днём курьер отправляется в 16:00, вечером — в 21:00. '
+                   'Выберите дневную или вечернюю доставку.')
 SHOP_TIMEZONE = timezone(timedelta(hours=5))
 COURIER_CONTACT = '@sulikeeee'
 COURIER_REPLY = ('По времени приезда, доставке к определённому часу и изменению адреса '
@@ -388,7 +391,7 @@ def operator_answer(text):
 def pending_operator(chat_id):
     with connection() as db:
         return db.execute('SELECT 1 FROM operator_offers WHERE chat_id=? AND created_at>?',
-                          (chat_id, time.time() - 86400)).fetchone() is not None
+                          (chat_id, time.time() - MEMORY_RETENTION_SECONDS)).fetchone() is not None
 
 
 def refuses_cash(text):
@@ -433,7 +436,7 @@ def draft_for(chat_id):
         row = db.execute('''SELECT details FROM perfume_drafts WHERE chat_id=? AND
                          (updated_at>? OR EXISTS (SELECT 1 FROM client_pauses
                            WHERE client_pauses.chat_id=perfume_drafts.chat_id AND active=1))''',
-                         (chat_id, time.time() - 86400)).fetchone()
+                          (chat_id, time.time() - MEMORY_RETENTION_SECONDS)).fetchone()
     return json.loads(row[0]) if row else {}
 
 
@@ -460,13 +463,28 @@ def shop_now():
 
 
 def delivery_choice():
-    if shop_now().hour >= 16:
-        return 'На дневную доставку заказы уже закрыты. Оформить на вечернюю (21:00)?'
+    now = shop_now()
+    if (now.hour, now.minute) >= (21, 20):
+        tomorrow = (now.date() + timedelta(days=1)).strftime('%d.%m')
+        return (f'Сегодняшние выезды уже завершены. На завтра, {tomorrow}, доступны два варианта:\n'
+                '• Днём: курьер выезжает в 16:00.\n'
+                '• Вечером: курьер выезжает в 21:00.\n'
+                'Выберите дневную или вечернюю доставку.')
+    if now.hour >= 16:
+        return ('Дневной выезд на сегодня уже закрыт. Сегодня остался вечерний выезд: '
+                'курьер отправляется в 21:00. Выбираем вечернюю доставку?')
     return DELIVERY_CHOICE
 
 
 def enforce_delivery_cutoff(details):
-    if shop_now().hour >= 16 and details.get('delivery_slot') == 'Дневная (16:00)':
+    now = shop_now()
+    slot = details.get('delivery_slot')
+    if (now.hour, now.minute) >= (21, 20) and slot in ('Дневная (16:00)', 'Вечерняя (21:00)'):
+        details['delivery_date'] = (now.date() + timedelta(days=1)).isoformat()
+        return False
+    if details.get('delivery_date') == now.date().isoformat():
+        details.pop('delivery_date', None)
+    if now.hour >= 16 and slot == 'Дневная (16:00)':
         details.pop('delivery_slot')
         return True
     return False
@@ -518,6 +536,12 @@ def clean_patch(extraction):
 
 def merge_order_patch(details, patch):
     details.update(patch)
+    if 'delivery_slot' in patch:
+        now = shop_now()
+        if (now.hour, now.minute) >= (21, 20):
+            details['delivery_date'] = (now.date() + timedelta(days=1)).isoformat()
+        elif 'delivery_date' not in patch:
+            details.pop('delivery_date', None)
     if details.get('items') and 'items' not in patch:
         # Legacy single-product updates still apply to the first product.
         for name in ('model', 'flavor'):
@@ -541,11 +565,25 @@ def details_text(details):
         for index, item in enumerate(details['items'], 1):
             lines.append(f'{index}. {item.get("model") or "модель не указана"} — '
                          f'{item.get("flavor") or "вкус не указан"}, {item["quantity"]} шт.')
-        lines.append(f'Доставка: {details.get("delivery_slot") or "не указано"}')
+        lines.append(f'Доставка: {delivery_description(details)}')
         return '\n'.join(lines)
-    return '\n'.join(
+    lines = [
         f'{FIELD_LABELS[name].capitalize()}: {details.get(name) or "не указано"}'
-        for name in FIELD_LABELS)
+        for name in FIELD_LABELS]
+    if details.get('delivery_date'):
+        lines[-1] = f'Доставка: {delivery_description(details)}'
+    return '\n'.join(lines)
+
+
+def delivery_description(details):
+    slot = details.get('delivery_slot') or 'не указано'
+    if details.get('delivery_date'):
+        try:
+            day = datetime.fromisoformat(details['delivery_date']).strftime('%d.%m')
+        except ValueError:
+            day = details['delivery_date']
+        return f'{day} (завтра), {slot}'
+    return slot
 
 
 def parse_catalog_prices(text):
@@ -832,7 +870,7 @@ def order_payload(details, chat_id, username, prices=None):
         f'Номер : {details.get("phone") or "не указано"}',
         f'Модель : {details.get("model") or "не указано"}',
         f'Вкус : {details.get("flavor") or "не указано"}',
-        f'Доставка : {details.get("delivery_slot") or "не указано"}',
+        f'Доставка : {delivery_description(details)}',
     ]
     if details.get('items'):
         # One delivery charge for the whole basket, including repeated products.
@@ -840,7 +878,7 @@ def order_payload(details, chat_id, username, prices=None):
         for index, item in enumerate(details['items'], 1):
             lines.append(f'{index}. {item.get("model") or "не указано"} | '
                          f'{item.get("flavor") or "не указано"} | {item["quantity"]} шт.')
-        lines.append(f'Доставка : {details.get("delivery_slot") or "не указано"}')
+        lines.append(f'Доставка : {delivery_description(details)}')
     total = order_total(details, prices)
     if total is not None:
         lines.extend(['', str(total)])
@@ -854,8 +892,7 @@ def customer_identity(chat_id, username):
 
 
 def summary_reply(details, chat_id, username, prices=None):
-    terms = ('Оплата только наличными.\nВечерняя выезжает в 21:00\n' + DELIVERY_LOCATION
-             if shop_now().hour >= 16 else TERMS)
+    terms = 'Оплата только наличными.\n' + delivery_schedule_text() + '\n' + DELIVERY_LOCATION
     return ('Всё верно?\n' + details_text(details)
             + '\nTelegram: ' + customer_identity(chat_id, username) + '\n' + terms
             + totals_text(details, prices)
@@ -939,12 +976,11 @@ def answer_question(db, chat_id, text, extraction, prices=None):
     answer = (extraction.answer or '').strip()
     if answer and (topic == 'ordering'
                    or (topic == 'payment' and 'только наличными' in answer.lower())
-                   or (topic == 'delivery' and '16:00' in answer and '21:00' in answer)
-                   or (topic == 'pickup' and 'только доставка' in answer.lower())):
+                    or (topic == 'pickup' and 'только доставка' in answer.lower())):
         return answer
     if topic == 'order_total':
         row = db.execute('SELECT details FROM perfume_drafts WHERE chat_id=? AND updated_at>?',
-                         (chat_id, time.time() - 86400)).fetchone()
+                         (chat_id, time.time() - MEMORY_RETENTION_SECONDS)).fetchone()
         if row:
             return totals_text(json.loads(row[0]), prices).strip()
         row = db.execute('SELECT total FROM confirmed_orders WHERE chat_id=? ORDER BY id DESC LIMIT 1',
@@ -955,7 +991,7 @@ def answer_question(db, chat_id, text, extraction, prices=None):
     if topic == 'payment':
         return 'Только наличными. Перевод, карта, Kaspi, QR — нет.'
     if topic == 'delivery':
-        return DELIVERY_TIMES + '\n' + DELIVERY_LOCATION
+        return delivery_schedule_text() + '\n' + DELIVERY_LOCATION
     if topic == 'pickup':
         return 'Самовывоза нет — только доставка.'
     if topic == 'delivery_fee':
@@ -987,7 +1023,22 @@ def delivery_status_reply(db, chat_id):
     if departure_passed(details, row[1]):
         return ('Ваша доставка уже выехала. По времени приезда напишите курьеру '
                 f'{COURIER_CONTACT}: https://t.me/sulikeeee. Точное время приезда подскажет он.')
-    return f'Ваша доставка ещё не отправилась, она выезжает в {departure_time}.'
+    date_note = 'завтра ' if details.get('delivery_date') else 'сегодня '
+    return (f'Ваша доставка ещё не отправилась. Курьер выезжает {date_note}'
+            f'в {departure_time}; это время отправления, точное время приезда подскажет курьер.')
+
+
+def delivery_schedule_text():
+    now = shop_now()
+    if (now.hour, now.minute) >= (21, 20):
+        tomorrow = (now.date() + timedelta(days=1)).strftime('%d.%m')
+        return (f'Сегодняшние выезды уже завершены. На завтра, {tomorrow}:\n'
+                '• Дневной выезд: курьер отправляется в 16:00.\n'
+                '• Вечерний выезд: курьер отправляется в 21:00.')
+    if now.hour >= 16:
+        return ('На сегодня доступен вечерний выезд: курьер отправляется в 21:00. '
+                'Дневной выезд уже завершён.')
+    return DELIVERY_TIMES
 
 
 def delivery_eta_question(text, extraction):
@@ -998,7 +1049,8 @@ def delivery_eta_question(text, extraction):
 
 
 def order_memory_cutoff():
-    return (shop_now().astimezone(timezone.utc) - timedelta(hours=24)).replace(tzinfo=None).isoformat()
+    return (shop_now().astimezone(timezone.utc) - timedelta(seconds=MEMORY_RETENTION_SECONDS)).replace(
+        tzinfo=None).isoformat()
 
 
 def forget_expired_orders(db):
@@ -1012,7 +1064,8 @@ def forget_expired_orders(db):
         SELECT id FROM confirmed_orders WHERE julianday(confirmed_at)<=julianday(?))''', (order_memory_cutoff(),))
     db.execute('DELETE FROM confirmed_orders WHERE julianday(confirmed_at)<=julianday(?)', (order_memory_cutoff(),))
     db.execute('''DELETE FROM order_edit_sessions WHERE updated_at<=? OR
-        (order_id IS NOT NULL AND order_id NOT IN (SELECT id FROM confirmed_orders))''', (time.time()-86400,))
+        (order_id IS NOT NULL AND order_id NOT IN (SELECT id FROM confirmed_orders))''',
+                 (time.time() - MEMORY_RETENTION_SECONDS,))
 
 
 def backfill_confirmed_orders(db):
@@ -1058,8 +1111,10 @@ def remembered_orders(chat_id):
 
 
 def departure_passed(details, confirmed_at):
-    # Old orders stay closed the following morning, rather than reopening at midnight.
-    day = datetime.fromisoformat(confirmed_at).replace(tzinfo=timezone.utc).astimezone(SHOP_TIMEZONE)
+    if details.get('delivery_date'):
+        day = datetime.fromisoformat(details['delivery_date']).replace(tzinfo=SHOP_TIMEZONE)
+    else:
+        day = datetime.fromisoformat(confirmed_at).replace(tzinfo=timezone.utc).astimezone(SHOP_TIMEZONE)
     hour = 16 if normalize_delivery_slot(details.get('delivery_slot')) == 'Дневная (16:00)' else 21
     departure = day.replace(hour=hour, minute=0, second=0, microsecond=0)
     return shop_now() >= departure
@@ -1237,7 +1292,7 @@ def process_message(chat_id, message_id, text, username, extraction, prices=None
         row = db.execute('''SELECT details, awaiting_confirmation FROM perfume_drafts WHERE chat_id=? AND
                          (updated_at>? OR EXISTS (SELECT 1 FROM client_pauses
                            WHERE client_pauses.chat_id=perfume_drafts.chat_id AND active=1))''',
-                         (chat_id, time.time() - 86400)).fetchone()
+                         (chat_id, time.time() - MEMORY_RETENTION_SECONDS)).fetchone()
         details = json.loads(row[0]) if row else {}
         awaiting = bool(row and row[1])
         cutoff_changed = enforce_delivery_cutoff(details)
@@ -1257,7 +1312,7 @@ def process_message(chat_id, message_id, text, username, extraction, prices=None
         if is_courier:
             db.execute('DELETE FROM operator_offers WHERE chat_id=?', (chat_id,))
         offer = db.execute('SELECT issue, customer_message FROM operator_offers WHERE chat_id=? AND created_at>?',
-                           (chat_id, time.time() - 86400)).fetchone()
+                          (chat_id, time.time() - MEMORY_RETENTION_SECONDS)).fetchone()
         if requests_operator(text) and not offer:
             issue = (extraction.operator_reason or '').strip() or 'Клиент вызвал оператора.'
             offer = (issue, text[:1600])
@@ -1426,7 +1481,7 @@ def process_message(chat_id, message_id, text, username, extraction, prices=None
         # An empty draft also counts as started (e.g. "хочу заказать").
         if not row and DELIVERY_FEE_NOTE not in reply and db.execute(
                 'SELECT 1 FROM perfume_drafts WHERE chat_id=? AND updated_at>?',
-                (chat_id, time.time() - 86400)).fetchone():
+                (chat_id, time.time() - MEMORY_RETENTION_SECONDS)).fetchone():
             reply += '\n' + DELIVERY_FEE_NOTE
         if (extraction.shares_assortment or extraction.suggestions) and CATALOG_URL not in reply:
             reply += '\n' + CATALOG_URL
@@ -1449,7 +1504,7 @@ def recent_turns(chat_id):
     with connection() as db, db:
         forget_expired_orders(db)
         rows = db.execute('''SELECT message, parsed_json FROM parsed_logs
-            WHERE chat_id=? AND replied=1 AND created_at >= datetime('now', '-24 hours')
+            WHERE chat_id=? AND replied=1 AND created_at >= datetime('now', '-30 hours')
             AND julianday(created_at)>COALESCE((SELECT julianday(forgotten_at)
                 FROM order_memory_resets WHERE chat_id=parsed_logs.chat_id), 0)
             ORDER BY message_id DESC LIMIT 6''', (chat_id,)).fetchall()
@@ -1466,8 +1521,10 @@ async def extract_message(ai, text, draft, prices=None, options=None, history=No
     result = await generate_with_retry(
         ai, 60,
         contents=json.dumps({'shop_time': shop_now().isoformat(),
-                             'available_delivery_slots': (['Вечерняя (21:00)'] if shop_now().hour >= 16
-                                                          else ['Дневная (16:00)', 'Вечерняя (21:00)']),
+                              'available_delivery_slots': (['Дневная (16:00)', 'Вечерняя (21:00)']
+                                                           if (shop_now().hour, shop_now().minute) >= (21, 20)
+                                                           else ['Вечерняя (21:00)'] if shop_now().hour >= 16
+                                                           else ['Дневная (16:00)', 'Вечерняя (21:00)']),
                              'recent_turns': history or [], 'current_draft': draft, 'remembered_orders': remembered or {},
                              'customer_message': text[:12000],
                              'catalog': prices or {}, 'previous_options': options or [],
