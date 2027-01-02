@@ -717,7 +717,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('Telegram ID клиента: 101', card)
         self.assertIn('Проблема: Нет наличных, хочет оплатить переводом.', card)
         self.assertIn('Приостановлен:', card)
-        self.assertIn('(UTC)', card)
+        self.assertIn('(GMT+5)', card)
         self.assertIn('@customer', card)
 
     def test_resume_ignores_messages_sent_during_handoff(self):

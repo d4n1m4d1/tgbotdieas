@@ -7,7 +7,7 @@ interpreted and answered by GLM 5.3 via OpenRouter; order handling and forwardin
 
 - Identifies itself as an automated одноразки sales consultant.
 - Collects several products, flavors and quantities in one basket across messages. Customers can add, edit or remove items. Every item needs a model and flavor.
-- Collects address and phone before asking for delivery time. At and after 16:00 Almaty time (UTC+5), daytime delivery is unavailable, including when confirming a draft started earlier. The customer must choose evening delivery.
+- Collects address and phone before asking for delivery time. At and after 16:00 Almaty time (GMT+5), daytime delivery is unavailable, including when confirming a draft started earlier. The customer must choose evening delivery.
 - Reads the sender's actual Telegram username; uses their Telegram ID/contact link if absent.
 - Availability, selection, catalog and price questions receive https://t.me/TempleSmok/8.
 - Confirmed orders are forwarded in this exact form (catalog price + 1000 for delivery; omitted if the model is not listed):
@@ -132,7 +132,7 @@ customer is held, and the operator notice can still reach the operator. Other cu
 chats continue normally. The global Resume button never clears individual pauses.
 
 @nikolaystop_bot sends each authorized administrator a separate Russian message for each handoff, with
-Telegram ID, username, the problem, original message and pause time (explicit UTC).
+Telegram ID, username, the problem, original message and pause time (GMT+5).
 The message has a «Продолжить для этого клиента» button; any authorized administrator may use it. Resuming updates the card and records the resume time. Messages
 received during the individual pause are not replayed. Old cards cannot resume a
 newer pause for the same customer. Individual pauses survive process restarts.
@@ -161,7 +161,7 @@ in the durable outbox are migrated on startup. The AI receives the customer's ow
 orders and pending amendment so it can distinguish a correction from a separate purchase.
 Amendments require customer confirmation and survive restarts. For daytime orders,
 changes close at 16:00 on the order's delivery date; for evening orders they close at
-21:00, using Almaty time (UTC+5). The deadline is checked again when confirming changes.
+21:00, using Almaty time (GMT+5). The deadline is checked again when confirming changes.
 After departure, products/flavors cannot change, and address/phone changes are directed
 to @sulikeeee. Before departure the bot can update all order details. Group amendment
 notices omit amounts for address/phone/flavor changes and include a recalculated total
@@ -169,3 +169,17 @@ when the model changes. An original order still awaiting its first sending attem
 updated in place. Other amendment notices wait until the original order is delivered.
 
 Orders use ORDER_DESTINATION=-5001096471 (Бешпармак и кумыс). Operator notices remain directed to the operator. DB_FILENAME=parsed_logs_nikolay.db isolates the new account's conversations. CONTROL_ADMIN_IDS preserves additional administrators as comma-separated numeric IDs. TG_SESSION must belong to the operator and must remain secret.
+
+
+## Shop-only assistant and order memory
+
+Unrelated coding, homework, games, roleplay and general-purpose requests receive a short
+orders-only refusal. GLM classifies scope and the application supplies the refusal without
+altering drafts or triggering operator handoffs. Greetings and genuine shop questions remain
+allowed. All displayed times use Almaty GMT+5, including operator cards.
+
+Confirmed order memory expires 24 hours after its original confirmation. Edits do not renew
+this period. Expiry removes the structured order and pending amendment from conversational
+memory, clears earlier conversation context, and prevents legacy migration from restoring
+the order. Total/status lookup cannot fall back to an expired order. Durable delivery records
+remain available so queued group messages can finish sending. Order numbers are never reused.
