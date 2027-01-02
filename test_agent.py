@@ -203,6 +203,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('Waka 20000 | манго | 2 шт.', payload)
         self.assertIn('ELFBAR 23000 | мята | 1 шт.', payload)
         self.assertTrue(payload.endswith('45000'))
+        self.assertNotIn(agent.DELIVERY_FEE_NOTE, payload)
+        self.assertNotIn('Итого:', payload)
         self.assertEqual(agent.draft_for(101), {})
 
     def test_total_question_with_unchanged_items_does_not_repeat_summary(self):
@@ -869,6 +871,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(requests[1].peer, 'order-group')
         self.assertEqual(requests[2].peer, 'operator-account')
         self.assertEqual(requests[1].message, requests[2].message)
+
+    def test_old_queued_order_omits_delivery_fee_notice_when_forwarded(self):
+        self.full_order()
+        self.message(2, 'Подтверждаю')
+        with agent.connection() as db, db:
+            row = db.execute('SELECT id, payload FROM perfume_outbox').fetchone()
+            db.execute('UPDATE perfume_outbox SET payload=? WHERE id=?',
+                       (agent.DELIVERY_FEE_NOTE + '\n' + row[1], row[0]))
+        requests = []
+        async def transport(request):
+            requests.append(request)
+        asyncio.run(agent.deliver_one(transport, 'order-group'))
+        self.assertNotIn(agent.DELIVERY_FEE_NOTE, requests[0].message)
+        self.assertIn('Доставка : Дневная (16:00)', requests[0].message)
 
     def test_retry_keeps_telegram_deduplication_id(self):
         self.full_order()

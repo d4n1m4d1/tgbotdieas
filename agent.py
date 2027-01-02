@@ -802,7 +802,6 @@ def order_payload(details, chat_id, username, prices=None):
             lines.append(f'{index}. {item.get("model") or "не указано"} | '
                          f'{item.get("flavor") or "не указано"} | {item["quantity"]} шт.')
         lines.append(f'Доставка : {details.get("delivery_slot") or "не указано"}')
-        lines.append(totals_text(details, prices).strip())
     total = order_total(details, prices)
     if total is not None:
         lines.extend(['', str(total)])
@@ -1298,6 +1297,9 @@ async def deliver_one(tg, recipient, operator_recipient=None):
     if row is None:
         return False
     order_id, payload, random_id, attempts, kind = row
+    if kind == 'order':
+        # Also cover orders queued before this formatting update.
+        payload = '\n'.join(line for line in payload.split('\n') if line.strip() != DELIVERY_FEE_NOTE)
     try:
         if kind == 'operator' and operator_recipient is not None and operator_recipient != recipient:
             with connection() as db, db:
