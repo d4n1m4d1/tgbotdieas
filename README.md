@@ -6,7 +6,8 @@ interpreted and answered by GLM 5.3 via OpenRouter; order handling and forwardin
 ## Customer flow
 
 - Identifies itself as an automated одноразки sales consultant.
-- Collects delivery address, phone number, disposable model/name, flavor (вкус) and delivery slot across messages. Модель, вкус and delivery choice are required; asks «Дневная (16:00) или Вечерняя (21:00)?».
+- Collects several products, flavors and quantities in one basket across messages. Customers can add, edit or remove items. Every item needs a model and flavor.
+- Collects address and phone before asking for delivery time. At and after 16:00 Almaty time (UTC+5), daytime delivery is unavailable, including when confirming a draft started earlier. The customer must choose evening delivery.
 - Reads the sender's actual Telegram username; uses their Telegram ID/contact link if absent.
 - Availability, selection, catalog and price questions receive https://t.me/TempleSmok/8.
 - Confirmed orders are forwarded in this exact form (catalog price + 1000 for delivery; omitted if the model is not listed):
@@ -22,18 +23,15 @@ interpreted and answered by GLM 5.3 via OpenRouter; order handling and forwardin
 16000
 ```
 
-- The +1000 delivery surcharge and the total price (catalog price + 1000) are shown in the confirmation summary; the surcharge is also shown during detail collection and in delivery-fee answers.
+- Calculates the total as the sum of catalog price × quantity for each item, plus 1000 for delivery once per order. The summary and group notification include every item and the full total. Unknown prices require clarification rather than a partial total.
+- Shows the delivery surcharge at the start and final summary, and when explicitly asked.
 
-- Answers customer questions without restarting the order checklist or losing saved details. Payment alternatives always receive the cash-only policy. Delivery-time questions receive the two scheduled runs:
-
-```
-Дневная выезжает в 16:00
-Вечерняя выезжает в 21:00
-```
+- ETA, urgent delivery, deadlines and address changes receive the courier contact @sulikeeee (https://t.me/sulikeeee). Order collection continues. Address changes after confirmation go to the courier without creating a new draft.
+- Explicit operator handoffs preserve the whole basket. When an administrator resumes the chat, the bot sends the next missing question or a fresh confirmation summary. Paused drafts do not expire during the handoff. Sending the order still requires customer confirmation.
 
 Pickup questions state that only delivery is available; delivery costs +1000 on top of the item price. Order-status answers use the actual forwarding queue state.
 - Payment and delivery notices appear in the confirmation summary or when answering the relevant question. Other replies stay brief and conversational; greetings and thanks do not repeat the order summary.
-  The manager must agree on the exact time; availability and prices are never invented.
+  The courier clarifies the exact arrival time; departure times are not arrival promises.
 - Shows a full summary saying the data will be passed to the operator; confirmed orders are routed to the manager/operator (Telegram ID 7478448003) or the configured order group.
 - Queues an order only after the customer explicitly confirms that summary.
 - /cancel clears an unsubmitted draft. Cancellation of submitted orders requires the manager.
@@ -49,7 +47,7 @@ revision). The order then uses the catalog name. If nothing matches, or several 
 the customer is asked to clarify the model. If GLM is unavailable, the customer's wording
 is kept. Temporary GLM server errors are retried; if message parsing still fails, the
 customer is asked to resend. The forwarded final price and the summary total are the
-catalog price plus 1000 for delivery.
+sum of catalog prices times quantities, plus 1000 for delivery once.
 When the customer has no username, the Клиент line contains their `tg://user?id=...`
 contact link. A durable SQLite outbox retries failed sends
 with Telegram's persisted random_id to reduce duplicates after restarts. The manager,

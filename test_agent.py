@@ -4,6 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import patch
+from datetime import datetime
 
 import httpx
 import agent
@@ -76,6 +78,9 @@ class WorkflowTests(unittest.TestCase):
         agent._catalog_prices_at = 0.0
         agent._ai_price_matches = {}
         agent.init_db()
+        self.clock = patch.object(agent, 'shop_now', return_value=datetime(2027, 1, 2, 15, 0, tzinfo=agent.SHOP_TIMEZONE))
+        self.clock_mock = self.clock.start()
+        self.addCleanup(self.clock.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -178,6 +183,143 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('model', agent.draft_for(101))
         self.assertNotIn(agent.DELIVERY_CHOICE, reply)
         self.assertIsNone(agent.price_for('Unknown 20000', prices))
+
+    def test_basket_quantities_total_and_forwarded_items(self):
+        prices = {'Waka 20000': '15000', 'ELFBAR 23000': '14000'}
+        items = [dict(model='Waka 20000', flavor='манго', quantity=2),
+                 dict(model='ELFBAR 23000', flavor='мята', quantity=1)]
+        self.message(1, 'Две ваки и элфбар', action='order', items=items, prices=prices)
+        self.message(2, 'адрес и номер', address='Сыганак 13', phone='87000000000', prices=prices)
+        summary = self.message(3, 'вечерняя', delivery_slot='вечерняя', prices=prices)
+        self.assertIn('15000 × 2 = 30000', summary)
+        self.assertIn('Товары: 44000', summary)
+        self.assertIn('Итого: 45000', summary)
+        self.assertEqual(summary.count(agent.DELIVERY_FEE_NOTE), 1)
+        total_reply = self.message(4, 'сколько всего?', action='question',
+                                   question_topic='order_total', prices=prices)
+        self.assertIn('Итого: 45000', total_reply)
+        self.message(5, 'Подтверждаю', prices=prices)
+        payload = self.rows('perfume_outbox')[0][3]
+        self.assertIn('Waka 20000 | манго | 2 шт.', payload)
+        self.assertIn('ELFBAR 23000 | мята | 1 шт.', payload)
+        self.assertTrue(payload.endswith('45000'))
+        self.assertEqual(agent.draft_for(101), {})
+
+    def test_total_question_with_unchanged_items_does_not_repeat_summary(self):
+        items = [dict(model='Waka 20000', flavor='манго', quantity=2)]
+        prices = {'Waka 20000':'15000'}
+        self.message(1, 'заказ', action='order', items=items, address='Сыганак 13',
+                     phone='87000000000', delivery_slot='вечерняя', prices=prices)
+        reply = self.message(2, 'сколько всего?', action='question', items=items,
+                             question_topic='order_total', prices=prices)
+        self.assertEqual(reply.count('Итого: 31000'), 1)
+        self.assertNotIn('Всё верно?', reply)
+
+    def test_resume_after_cutoff_requires_evening_and_fresh_confirmation(self):
+        self.full_order()
+        self.message(2, 'Вызвать оператора')
+        self.clock_mock.return_value = datetime(2027, 1, 2, 17, 0, tzinfo=agent.SHOP_TIMEZONE)
+        agent.resume_client(self.rows('client_pauses')[0][0])
+        sent = []
+        async def transport(request):
+            sent.append(request)
+        asyncio.run(agent.deliver_resumption(transport))
+        self.assertIn('вечернюю', sent[0].message)
+        self.assertNotIn('delivery_slot', agent.draft_for(101))
+        self.message(3, 'Да')
+        self.assertEqual(agent.draft_for(101)['delivery_slot'], 'Вечерняя (21:00)')
+        with agent.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM perfume_outbox WHERE kind='order'").fetchone()[0], 0)
+        self.message(4, 'Подтверждаю')
+        with agent.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM perfume_outbox WHERE kind='order'").fetchone()[0], 1)
+
+    def test_unknown_item_price_does_not_produce_partial_total(self):
+        details = {'items': [dict(model='Waka 20000', flavor='манго', quantity=2),
+                             dict(model='unknown', flavor='мята', quantity=1)]}
+        self.assertIsNone(agent.order_total(details, {'Waka 20000':'15000'}))
+        self.assertIn('уточним', agent.totals_text(details, {'Waka 20000':'15000'}))
+
+    def test_second_product_flavor_required_and_items_editable(self):
+        items = [dict(model='Waka 20000', flavor='манго', quantity=2),
+                 dict(model='ELFBAR 23000', flavor=None, quantity=1)]
+        reply = self.message(1, 'две и ещё одну', action='order', items=items,
+                             address='Сыганак 13', phone='87000000000', delivery_slot='вечерняя')
+        self.assertIn('позиции 2', reply)
+        self.assertIn('вкус', reply)
+        self.message(2, 'Подтверждаю')
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        items[1]['flavor'] = 'мята'
+        reply = self.message(3, 'мята', action='order', items=items)
+        self.assertIn('Всё верно?', reply)
+        self.assertEqual(len(agent.draft_for(101)['items']), 2)
+        items.pop(0)
+        reply = self.message(4, 'убери первую', action='order', items=items)
+        self.assertEqual(len(agent.draft_for(101)['items']), 1)
+        self.assertEqual(agent.draft_for(101)['model'], 'ELFBAR 23000')
+
+    def test_delivery_cutoff_rechecked_at_confirmation(self):
+        self.full_order()
+        self.clock_mock.return_value = datetime(2027, 1, 2, 16, 0, tzinfo=agent.SHOP_TIMEZONE)
+        reply = self.message(2, 'Подтверждаю')
+        self.assertEqual(self.rows('perfume_outbox'), [])
+        self.assertNotIn('delivery_slot', agent.draft_for(101))
+        self.assertIn('вечернюю', reply)
+        reply = self.message(3, 'Да')
+        self.assertIn('Всё верно?', reply)
+        self.assertEqual(agent.draft_for(101)['delivery_slot'], 'Вечерняя (21:00)')
+        self.message(4, 'Подтверждаю')
+        self.assertEqual(len(self.rows('perfume_outbox')), 1)
+
+    def test_daytime_not_accepted_after_cutoff_but_evening_is_last(self):
+        self.clock_mock.return_value = datetime(2027, 1, 2, 16, 1, tzinfo=agent.SHOP_TIMEZONE)
+        reply = self.full_order()
+        self.assertIn('вечернюю', reply)
+        self.assertNotIn('delivery_slot', agent.draft_for(101))
+        self.message(2, 'Дневная', delivery_slot='дневная')
+        self.assertNotIn('delivery_slot', agent.draft_for(101))
+        self.message(3, 'Вечерняя', delivery_slot='вечерняя')
+        self.message(4, 'Подтверждаю')
+        self.assertEqual(len(self.rows('perfume_outbox')), 1)
+
+    def test_operator_resume_survives_long_pause_and_continues(self):
+        self.full_order()
+        self.message(2, 'Вызвать оператора')
+        pause_id = self.rows('client_pauses')[0][0]
+        with agent.connection() as db, db:
+            db.execute('UPDATE perfume_drafts SET updated_at=0')
+        self.assertTrue(agent.draft_for(101))
+        self.assertTrue(agent.resume_client(pause_id))
+        agent.init_db()
+        sent = []
+        async def transport(request):
+            sent.append(request)
+        self.assertTrue(asyncio.run(agent.deliver_resumption(transport)))
+        self.assertIn('Всё верно?', sent[0].message)
+        self.assertIn('Тестовая улица', sent[0].message)
+        self.assertFalse(asyncio.run(agent.deliver_resumption(transport)))
+        self.message(3, 'Подтверждаю')
+        with agent.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM perfume_outbox WHERE kind='order'").fetchone()[0], 1)
+
+    def test_customer_reply_before_resume_notice_continues_order(self):
+        self.full_order()
+        self.message(2, 'Вызвать оператора')
+        agent.resume_client(self.rows('client_pauses')[0][0])
+        reply = self.message(3, 'Ок')
+        self.assertIn('Всё верно?', reply)
+        async def transport(request):
+            self.fail('Stale reminder must be suppressed')
+        self.assertFalse(asyncio.run(agent.deliver_resumption(transport)))
+
+    def test_confirmed_address_change_goes_to_courier_without_new_order(self):
+        self.full_order()
+        self.message(2, 'Подтверждаю')
+        reply = self.message(3, 'Можно изменить адрес на Сыганак 1?', action='order',
+                             address='Сыганак 1', courier_question=True)
+        self.assertIn(agent.COURIER_CONTACT, reply)
+        self.assertEqual(agent.draft_for(101), {})
+        self.assertEqual(len(self.rows('perfume_outbox')), 1)
 
     def test_collect_across_messages_and_restart(self):
         reply = self.message(1, 'Хочу Elf Bar 600', action='order', model='Elf Bar 600')
@@ -336,8 +478,9 @@ class WorkflowTests(unittest.TestCase):
         self.message(1, 'Хочу Elf Bar 600', action='order', model='Elf Bar 600')
         before = agent.draft_for(101)
         reply = self.message(2, 'Во сколько доставка?', action='question', question_topic='delivery')
-        self.assertEqual(reply, 'Дневная выезжает в 16:00\nВечерняя выезжает в 21:00\n\n'
-                                + agent.OPERATOR_NOTE)
+        self.assertIn(agent.COURIER_CONTACT, reply)
+        self.assertIn('вкус', reply)
+        self.assertFalse(agent.client_state(101)[0])
         self.assertNotIn('наличными', reply)
         self.assertEqual(agent.draft_for(101), before)
 
@@ -347,7 +490,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(agent.pending_operator(101))
         self.assertEqual(self.rows('perfume_drafts'), [])
         reply = self.message(2, 'Сколько стоит доставка?', action='question', question_topic='delivery_fee')
-        self.assertEqual(reply, 'Доставка: +1000 к цене товара.\n\n' + agent.OPERATOR_NOTE)
+        self.assertEqual(reply, 'Доставка: +1000 за весь заказ.\n\n' + agent.OPERATOR_NOTE)
         self.assertFalse(agent.pending_operator(101))
 
     def test_delivery_fee_is_disclosed_during_collection_and_summary(self):
@@ -936,32 +1079,24 @@ class WorkflowTests(unittest.TestCase):
                      'Адрес сыганак 13', 'Какой вкус?'):
             self.assertFalse(agent.delivery_preference(text), text)
 
-    def test_exact_delivery_time_offers_operator_without_sending(self):
-        reply = self.message(1, 'Можно доставить ровно в 18:00?', action='question',
-                             question_topic='delivery')
-        self.assertIn('Дневная выезжает в 16:00', reply)
-        self.assertIn('Вечерняя выезжает в 21:00', reply)
-        self.assertIn('Вызвать оператора?', reply)
-        self.assertTrue(agent.pending_operator(101))
+    def test_delivery_requests_go_to_courier_and_keep_order_open(self):
+        self.message(1, 'Waka', action='order', model='Waka 20000')
+        for number, text in enumerate(('Можно доставить ровно в 18:00?', 'Привезите побыстрее',
+                                        'Через скок приедет?', 'До какого времени доставите?',
+                                        'Можно адрес поменять?'), 2):
+            reply = self.message(number, text, action='question', needs_operator=True)
+            self.assertIn(agent.COURIER_CONTACT, reply)
+            self.assertNotIn('Вызвать оператора?', reply)
+            self.assertFalse(agent.pending_operator(101))
+            self.assertFalse(agent.client_state(101)[0])
+            self.assertEqual(agent.draft_for(101)['model'], 'Waka 20000')
         self.assertEqual(self.rows('perfume_outbox'), [])
-
-    def test_faster_delivery_request_offers_operator_and_consent_pauses(self):
-        reply = self.message(1, 'Привезите побыстрее, пожалуйста')
-        self.assertIn('Вызвать оператора?', reply)
-        self.assertTrue(agent.pending_operator(101))
-        consent = self.message(2, 'Да, вызови оператора')
-        self.assertIn('оператору', consent)
-        row = self.rows('perfume_outbox')[0]
-        self.assertEqual(row[-1], 'operator')
-        self.assertIn('Клиент просит доставку в другое время или быстрее.', row[3])
-        self.assertIn('Привезите побыстрее, пожалуйста', row[3])
-        self.assertTrue(agent.client_state(101)[0])
 
     def test_greeting_and_questions_include_operator_note(self):
         greeting = self.message(1, 'Привет')
         self.assertIn(agent.OPERATOR_NOTE, greeting)
         answer = self.message(2, 'Когда доставка?', action='question', question_topic='delivery')
-        self.assertTrue(answer.endswith(agent.OPERATOR_NOTE))
+        self.assertIn(agent.COURIER_CONTACT, answer)
         self.assertFalse(agent.pending_operator(101))
 
     def test_customer_can_call_operator_directly_at_any_point(self):
@@ -992,7 +1127,7 @@ class WorkflowTests(unittest.TestCase):
                      model='вака 20к', flavor='манго')
         self.assertEqual(agent.draft_for(101), {'address': 'сыганак 13', 'phone': '+77000000000',
                                                 'model': 'вака 20к', 'flavor': 'манго'})
-        self.assertTrue(agent.pending_operator(101))
+        self.assertFalse(agent.pending_operator(101))
 
 
 if __name__ == '__main__':
