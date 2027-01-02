@@ -317,6 +317,7 @@ class WorkflowTests(unittest.TestCase):
     def test_confirmed_address_change_goes_to_courier_without_new_order(self):
         self.full_order()
         self.message(2, 'Подтверждаю')
+        self.clock_mock.return_value = datetime(2027, 1, 2, 16, 0, tzinfo=agent.SHOP_TIMEZONE)
         reply = self.message(3, 'Можно изменить адрес на Сыганак 1?', action='order',
                              address='Сыганак 1', courier_question=True)
         self.assertIn(agent.COURIER_CONTACT, reply)

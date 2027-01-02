@@ -155,4 +155,17 @@ notifications to that account. Telegram errors are logged as safe reason codes.
 
 ## Manager account
 
+Confirmed orders are saved in SQLite separately from new order drafts, including their
+basket, contact details, price snapshot and total. Existing structured group messages
+in the durable outbox are migrated on startup. The AI receives the customer's own recent
+orders and pending amendment so it can distinguish a correction from a separate purchase.
+Amendments require customer confirmation and survive restarts. For daytime orders,
+changes close at 16:00 on the order's delivery date; for evening orders they close at
+21:00, using Almaty time (UTC+5). The deadline is checked again when confirming changes.
+After departure, products/flavors cannot change, and address/phone changes are directed
+to @sulikeeee. Before departure the bot can update all order details. Group amendment
+notices omit amounts for address/phone/flavor changes and include a recalculated total
+when the model changes. An original order still awaiting its first sending attempt is
+updated in place. Other amendment notices wait until the original order is delivered.
+
 Orders use ORDER_DESTINATION=-5001096471 (Бешпармак и кумыс). Operator notices remain directed to the operator. DB_FILENAME=parsed_logs_nikolay.db isolates the new account's conversations. CONTROL_ADMIN_IDS preserves additional administrators as comma-separated numeric IDs. TG_SESSION must belong to the operator and must remain secret.

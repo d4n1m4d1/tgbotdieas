@@ -90,6 +90,8 @@ class OrderItem(BaseModel):
 
 
 class Extraction(BaseModel):
+    order_intent: Literal['auto', 'new', 'amend', 'view'] = 'auto'
+    order_id: int | None = Field(default=None, ge=1)
     action: Literal['catalog', 'order', 'question', 'other'] = 'other'
     question_topic: Literal['payment', 'delivery', 'pickup', 'delivery_fee', 'ordering', 'order_status', 'order_total', 'other'] = 'other'
     answer: str | None = Field(default=None, max_length=1200)
@@ -169,6 +171,18 @@ def init_db():
             id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 0,
             revision INTEGER NOT NULL DEFAULT 0, ignore_before REAL NOT NULL DEFAULT 0)''')
         db.execute('INSERT OR IGNORE INTO automation_state (id) VALUES (1)')
+        db.execute('''CREATE TABLE IF NOT EXISTS confirmed_orders (
+            id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, username TEXT,
+            details TEXT NOT NULL, prices TEXT NOT NULL, total INTEGER,
+            outbox_id INTEGER NOT NULL UNIQUE, confirmed_at TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 0)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS order_edit_drafts (
+            chat_id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL,
+            base_revision INTEGER NOT NULL, details TEXT NOT NULL,
+            prices TEXT NOT NULL, total INTEGER)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS order_update_jobs (
+            outbox_id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL)''')
+        backfill_confirmed_orders(db)
 
 
 def automation_state():
@@ -932,6 +946,153 @@ def answer_question(db, chat_id, text, extraction, prices=None):
     return answer or 'Уточнит менеджер.'
 
 
+def backfill_confirmed_orders(db):
+    """Recover structured orders from the durable, previously queued group messages."""
+    rows = db.execute('''SELECT id, chat_id, payload, created_at FROM perfume_outbox
+        WHERE kind='order' AND id NOT IN (SELECT outbox_id FROM confirmed_orders)''').fetchall()
+    for outbox_id, chat_id, payload, created_at in rows:
+        details = {}
+        for key, label in [('address', 'Адрес'), ('phone', 'Номер'), ('model', 'Модель'),
+                           ('flavor', 'Вкус'), ('delivery_slot', 'Доставка')]:
+            match = re.search(r'^' + label + r'\s*:\s*(.+)$', payload, re.M)
+            if match and match[1] != 'не указано':
+                details[key] = match[1].strip()
+        items = re.findall(r'^\d+\. (.+?) \| (.+?) \| (\d+) шт\.$', payload, re.M)
+        if items:
+            details['items'] = [dict(model=m, flavor=f, quantity=int(q)) for m, f, q in items]
+            details.update(model=items[0][0], flavor=items[0][1])
+        if missing_details(details):
+            continue
+        match = re.search(r'\n(\d+)\s*$', payload)
+        username = re.search(r'^Клиент\s*:\s*@([\w]+)', payload, re.M)
+        db.execute('''INSERT OR IGNORE INTO confirmed_orders
+            (chat_id, username, details, prices, total, outbox_id, confirmed_at)
+            VALUES (?, ?, ?, '{}', ?, ?, ?)''',
+                   (chat_id, username[1] if username else None, json.dumps(details, ensure_ascii=False),
+                    int(match[1]) if match else None, outbox_id, created_at))
+
+
+def remembered_orders(chat_id):
+    with connection() as db:
+        rows = db.execute('''SELECT id, details, confirmed_at FROM confirmed_orders
+            WHERE chat_id=? ORDER BY id DESC LIMIT 5''', (chat_id,)).fetchall()
+        edit = db.execute('SELECT order_id, details FROM order_edit_drafts WHERE chat_id=?', (chat_id,)).fetchone()
+    return {'orders': [dict(order_id=i, details=json.loads(d), confirmed_at=t) for i, d, t in rows],
+            'pending_edit': dict(order_id=edit[0], details=json.loads(edit[1])) if edit else None}
+
+
+def departure_passed(details, confirmed_at):
+    # Old orders stay closed the following morning, rather than reopening at midnight.
+    day = datetime.fromisoformat(confirmed_at).replace(tzinfo=timezone.utc).astimezone(SHOP_TIMEZONE)
+    hour = 16 if normalize_delivery_slot(details.get('delivery_slot')) == 'Дневная (16:00)' else 21
+    departure = day.replace(hour=hour, minute=0, second=0, microsecond=0)
+    return shop_now() >= departure
+
+
+def edit_confirmed_order(db, chat_id, message_id, text, username, extraction, prices, rejected_model):
+    if requests_operator(text) or db.execute('SELECT 1 FROM operator_offers WHERE chat_id=?', (chat_id,)).fetchone():
+        return None
+    pending = db.execute('SELECT order_id, base_revision, details, prices, total FROM order_edit_drafts WHERE chat_id=?',
+                         (chat_id,)).fetchone()
+    action = command(text)
+    if (pending and extraction.action == 'question' and extraction.order_intent == 'auto'
+            and not clean_patch(extraction) and not action):
+        return None
+    if extraction.order_intent == 'new':
+        db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        return None
+    draft = db.execute('SELECT 1 FROM perfume_drafts WHERE chat_id=?', (chat_id,)).fetchone()
+    wants_edit = extraction.order_intent == 'amend' or bool(re.search(
+        r'измен|помен|замен|вместо|исправ', text.lower()))
+    if not pending and not (extraction.order_intent == 'view' or wants_edit and not draft):
+        return None
+    rows = db.execute('''SELECT id, details, prices, total, outbox_id, confirmed_at, revision, username
+        FROM confirmed_orders WHERE chat_id=? ORDER BY id DESC LIMIT 10''', (chat_id,)).fetchall()
+    target = pending[0] if pending else extraction.order_id
+    if target:
+        rows = [r for r in rows if r[0] == target]
+    elif len(rows) > 1:
+        today = [r for r in rows if datetime.fromisoformat(r[5]).replace(tzinfo=timezone.utc)
+                 .astimezone(SHOP_TIMEZONE).date() == shop_now().date()]
+        rows = today or rows
+    if not rows:
+        return 'Не нашёл этот подтверждённый заказ. Уточните номер заказа.' if target else None
+    if len(rows) > 1:
+        return 'Какой заказ хотите изменить? Укажите номер:\n' + '\n'.join(
+            f'№{r[0]} — {json.loads(r[1]).get("delivery_slot")}, {r[5]} UTC' for r in rows)
+    order_id, raw, saved_prices, total, original_id, confirmed_at, revision, owner_name = rows[0]
+    original = json.loads(raw)
+    if extraction.order_intent == 'view':
+        return f'Ваш заказ №{order_id}:\n' + details_text(original) + (f'\nИтого: {total}' if total is not None else '')
+    if action == 'cancel':
+        db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        return 'Изменения отменены, подтверждённый заказ сохранён.'
+    if departure_passed(original, confirmed_at):
+        db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        return ('Заказ уже отправлен, изменить товары и вкусы нельзя. '
+                'По смене адреса или номера напишите курьеру ' + COURIER_CONTACT + '.')
+    if rejected_model:
+        return reclarify_reply(rejected_model, prices, extraction.suggestions)
+    if pending and pending[1] != revision:
+        db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        return 'Заказ уже изменился. Напишите ещё раз, что нужно поменять.'
+    updated = json.loads(pending[2]) if pending else dict(original)
+    patch = clean_patch(extraction)
+    if extraction.phone and 'phone' not in patch:
+        return 'Укажите номер из 10–15 цифр.'
+    if patch.get('delivery_slot') and patch['delivery_slot'] != original.get('delivery_slot'):
+        return 'Смену времени отправки уточните у курьера ' + COURIER_CONTACT + '.'
+    if patch:
+        merge_order_patch(updated, patch)
+    if action == 'confirm' and pending and not patch:
+        quote = json.loads(pending[3])
+        total = pending[4]
+        changed_models = [i.get('model') for i in order_items(original)] != [i.get('model') for i in order_items(updated)]
+        changes = []
+        for key, label in [('address', 'Новый адрес'), ('phone', 'Новый номер')]:
+            if updated.get(key) != original.get(key):
+                changes.append(f'{label}: {updated[key]}')
+        if order_items(updated) != order_items(original):
+            changes.append('Товары:\n' + '\n'.join(
+                f'{i["model"]} | {i["flavor"]} | {i.get("quantity", 1)} шт.' for i in order_items(updated)))
+        if changed_models:
+            changes.append(f'Новая сумма: {total}' if total is not None else 'Новую сумму уточнит оператор.')
+        db.execute('''UPDATE confirmed_orders SET details=?, prices=?, total=?, revision=revision+1 WHERE id=?''',
+                   (json.dumps(updated, ensure_ascii=False), pending[3], total, order_id))
+        sent, attempts = db.execute('SELECT sent, attempts FROM perfume_outbox WHERE id=?', (original_id,)).fetchone()
+        if not sent and not attempts:
+            payload = order_payload(updated, chat_id, owner_name or username, quote)
+            # Historical orders may lack unit prices but retain the confirmed total.
+            if order_total(updated, quote) is None and total is not None:
+                payload += '\n\n' + str(total)
+            db.execute('UPDATE perfume_outbox SET payload=? WHERE id=?', (payload, original_id))
+        else:
+            payload = f'Изменение заказа №{order_id}\nКлиент: {customer_identity(chat_id, owner_name or username)}\n' + '\n'.join(changes)
+            cursor = db.execute('''INSERT INTO perfume_outbox
+                (chat_id, confirmation_id, payload, random_id, kind) VALUES (?, ?, ?, ?, 'amendment')''',
+                (chat_id, message_id, payload, secrets.randbits(63)))
+            db.execute('INSERT INTO order_update_jobs VALUES (?, ?)', (cursor.lastrowid, order_id))
+        db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        return f'Изменения заказа №{order_id} сохранены.'
+    if updated == original:
+        db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        return 'Что хотите изменить в заказе — товары, адрес или номер?'
+    if missing_details(updated):
+        return 'Для изменения нужны полные данные товара, адрес и номер. Уточните, пожалуйста.'
+    pricing_changed = [(i.get('model'), i.get('quantity', 1)) for i in order_items(updated)] != [
+        (i.get('model'), i.get('quantity', 1)) for i in order_items(original)]
+    quote = dict(prices or {}) if pricing_changed else json.loads(saved_prices)
+    new_total = order_total(updated, quote) if pricing_changed else total
+    if pricing_changed and new_total is None:
+        return 'Не удалось проверить цену всех товаров. Уточните модель по ассортименту:\n' + CATALOG_URL
+    db.execute('''INSERT OR REPLACE INTO order_edit_drafts VALUES (?, ?, ?, ?, ?, ?)''',
+               (chat_id, order_id, revision, json.dumps(updated, ensure_ascii=False),
+                json.dumps(quote, ensure_ascii=False), new_total))
+    return (f'Проверьте изменения заказа №{order_id}:\n' + details_text(updated)
+            + (f'\nИтого: {new_total}' if new_total is not None else '')
+            + '\nПодтверждаете изменения? Отмена: /cancel.')
+
+
 def process_message(chat_id, message_id, text, username, extraction, prices=None, rejected_model=None):
     """Atomically save reply, draft update and confirmed order before network calls."""
     with connection() as db, db:
@@ -940,6 +1101,12 @@ def process_message(chat_id, message_id, text, username, extraction, prices=None
                               (chat_id, message_id)).fetchone()
         if existing:
             return json.loads(existing[0]).get('reply', 'Сообщение уже обработано.')
+        amended_reply = edit_confirmed_order(db, chat_id, message_id, text, username, extraction, prices, rejected_model)
+        if amended_reply is not None:
+            db.execute('INSERT INTO parsed_logs (chat_id, message_id, message, parsed_json) VALUES (?, ?, ?, ?)',
+                       (chat_id, message_id, text, json.dumps({'extraction': extraction.model_dump(),
+                                                             'reply': amended_reply}, ensure_ascii=False)))
+            return amended_reply
         resuming = db.execute('SELECT 1 FROM draft_resumptions WHERE chat_id=? AND sent=0',
                               (chat_id,)).fetchone() is not None
         db.execute('UPDATE draft_resumptions SET sent=1 WHERE chat_id=?', (chat_id,))
@@ -1022,6 +1189,13 @@ def process_message(chat_id, message_id, text, username, extraction, prices=None
                     (chat_id, confirmation_id, payload, random_id) VALUES (?, ?, ?, ?)''',
                            (chat_id, message_id, payload, secrets.randbits(63)))
                 db.execute('DELETE FROM perfume_drafts WHERE chat_id=?', (chat_id,))
+                queued = db.execute('SELECT id, created_at FROM perfume_outbox WHERE chat_id=? AND confirmation_id=?',
+                                    (chat_id, message_id)).fetchone()
+                db.execute('''INSERT OR IGNORE INTO confirmed_orders
+                    (chat_id, username, details, prices, total, outbox_id, confirmed_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                    (chat_id, username, json.dumps(details, ensure_ascii=False), json.dumps(prices or _catalog_prices),
+                     order_total(details, prices), queued[0], shop_now().astimezone(timezone.utc).replace(tzinfo=None).isoformat()))
                 reply = 'Заказ подтверждён, в очереди на отправку.'
             elif not missing_details(details):
                 # Recover drafts saved before awaiting_confirmation was introduced.
@@ -1159,17 +1333,26 @@ def recent_turns(chat_id):
     return turns[::-1]
 
 
-async def extract_message(ai, text, draft, prices=None, options=None, history=None):
+async def extract_message(ai, text, draft, prices=None, options=None, history=None, remembered=None):
     result = await generate_with_retry(
         ai, 60,
         contents=json.dumps({'shop_time': shop_now().isoformat(),
                              'available_delivery_slots': (['Вечерняя (21:00)'] if shop_now().hour >= 16
                                                           else ['Дневная (16:00)', 'Вечерняя (21:00)']),
-                             'recent_turns': history or [], 'current_draft': draft, 'customer_message': text[:12000],
+                             'recent_turns': history or [], 'current_draft': draft, 'remembered_orders': remembered or {},
+                             'customer_message': text[:12000],
                              'catalog': prices or {}, 'previous_options': options or [],
                              'catalog_post': _catalog_post_text[:16000] if prices else ''}, ensure_ascii=False),
         system_instruction=(
                 'You are the conversational assistant of a Russian-speaking disposable shop (одноразки). '
+                'Use order_intent=amend when changing a confirmed order, view when asking what was ordered, '
+                'new for an explicitly separate purchase, auto otherwise. remembered_orders contains only '
+                'this customer orders and a pending_edit. For amendments select order_id from that list; '
+                'if ambiguous ask which order and never choose arbitrarily. For pending_edit use its '
+                'updated details as context for standalone answers and product changes. For an amendment '
+                'return the COMPLETE updated items using the selected confirmed order as the base, '
+                'preserving every unchanged product and quantity. Never copy confirmed products into a NEW '
+                'order. If the customer selects a requested order number, return amend and that order_id. '
                 'Orders can contain several products and quantities. Use items when adding, removing, '
                 'editing or ordering products, including a single product. Return the COMPLETE UPDATED '
                 'basket, preserving unchanged items from current_draft. Each item has model, flavor and '
@@ -1182,15 +1365,16 @@ async def extract_message(ai, text, draft, prices=None, options=None, history=No
                 'but no items, include that product when the customer adds another. Leave items null '
                 'when there is no product change (addresses, phone numbers, thanks, courier questions). '
                 'The complete items snapshot is the exception to extracting current-message-only fields: '
-                'include unchanged products already in the draft, but never old confirmed products. '
+                'include unchanged products already in the draft or selected order being amended. '
                 'Set question_topic=order_total for requests about the basket total; Python calculates '
                 'prices times quantities plus one delivery fee of 1000 per ORDER. Never invent totals. '
                 'Set courier_question=true for ETA, arrival, speed, deadline/by-what-time requests, '
                 'or changing the delivery address. Refer these questions to @sulikeeee and continue '
                 'order collection. Do not set needs_operator for these delivery questions. After an '
                 'ordinary question about payment for delivery or its cost, keep courier_question=false. '
-                'After an '
-                'order is confirmed, address changes go to the courier, not a new draft. For an unfinished '
+                'For confirmed amendments extract replacement address/phone too. Python checks departure '
+                'at 16:00 daytime or 21:00 evening Almaty: before departure all edits are allowed; after '
+                'departure products cannot change and address/phone changes go to the courier. For an unfinished '
                 'draft extract any explicitly given replacement address and keep collecting. '
                 'shop_time uses Almaty UTC+5. At or after 16:00 today only evening delivery is available. '
                 'Do not select daytime after the cutoff or claim a departure time is an arrival promise. '
@@ -1281,8 +1465,7 @@ async def extract_message(ai, text, draft, prices=None, options=None, history=No
     extraction = result
     # Preserve formatting and digits even if GLM normalizes a standalone phone.
     if re.fullmatch(r'[+()\d .-]+', text.strip()) and 10 <= len(re.sub(r'\D', '', text)) <= 15:
-        return Extraction(action='order', phone=text.strip()[:80], follow_up=extraction.follow_up,
-                          ask_for=extraction.ask_for)
+        return extraction.model_copy(update={'action': 'order', 'phone': text.strip()[:80]})
     return extraction
 
 
@@ -1293,6 +1476,12 @@ async def deliver_one(tg, recipient, operator_recipient=None):
         row = db.execute('''SELECT id, payload, random_id, attempts, kind FROM perfume_outbox AS queue
             WHERE sent=0 AND next_attempt<=? AND (kind='operator' OR NOT EXISTS
                 (SELECT 1 FROM client_pauses WHERE chat_id=queue.chat_id AND active=1))
+            AND (kind!='amendment' OR EXISTS (
+                SELECT 1 FROM order_update_jobs job JOIN confirmed_orders orders ON orders.id=job.order_id
+                JOIN perfume_outbox parent ON parent.id=orders.outbox_id
+                WHERE job.outbox_id=queue.id AND parent.sent=1 AND NOT EXISTS (
+                    SELECT 1 FROM order_update_jobs earlier JOIN perfume_outbox pending ON pending.id=earlier.outbox_id
+                    WHERE earlier.order_id=job.order_id AND pending.sent=0 AND pending.id<queue.id)))
             ORDER BY id LIMIT 1''', (time.time(),)).fetchone()
     if row is None:
         return False
@@ -1528,7 +1717,7 @@ async def main():
                         catalog = await refresh_prices(tg, force=asks_catalog_check(event.raw_text))
                         task = asyncio.create_task(extract_message(
                             ai, event.raw_text, draft_for(event.chat_id), catalog,
-                            last_options(event.chat_id, catalog), recent_turns(event.chat_id)))
+                            last_options(event.chat_id, catalog), recent_turns(event.chat_id), remembered_orders(event.chat_id)))
                         in_flight.add(task)
                         try:
                             extraction = await task
@@ -1536,7 +1725,7 @@ async def main():
                                 catalog = await refresh_prices(tg, force=True)
                                 extraction = await extract_message(
                                     ai, event.raw_text, draft_for(event.chat_id), catalog,
-                                    last_options(event.chat_id, catalog), recent_turns(event.chat_id))
+                                    last_options(event.chat_id, catalog), recent_turns(event.chat_id), remembered_orders(event.chat_id))
                         except asyncio.CancelledError:
                             return
                         except (httpx.HTTPError, asyncio.TimeoutError, ValueError):
