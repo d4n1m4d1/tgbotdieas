@@ -17,9 +17,9 @@ from urllib.request import Request, urlopen
 from dotenv import load_dotenv
 import httpx
 from pydantic import BaseModel, Field
-from telethon import Button, TelegramClient, events, functions
+from telethon import Button, TelegramClient, events, functions, utils
 from telethon.sessions import StringSession
-from telethon.tl.types import Channel as TelegramChannel, Chat as TelegramChat
+from telethon.tl.types import Channel as TelegramChannel, Chat as TelegramChat, InputReplyToMessage
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
@@ -91,6 +91,7 @@ class OrderItem(BaseModel):
 
 class Extraction(BaseModel):
     out_of_scope: bool = False
+    edit_field: Literal['address', 'phone', 'products'] | None = None
     order_intent: Literal['auto', 'new', 'amend', 'view'] = 'auto'
     order_id: int | None = Field(default=None, ge=1)
     action: Literal['catalog', 'order', 'question', 'other'] = 'other'
@@ -181,6 +182,8 @@ def init_db():
             chat_id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL,
             base_revision INTEGER NOT NULL, details TEXT NOT NULL,
             prices TEXT NOT NULL, total INTEGER)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS order_edit_sessions (
+            chat_id INTEGER PRIMARY KEY, order_id INTEGER, requested_field TEXT, updated_at REAL NOT NULL)''')
         db.execute('''CREATE TABLE IF NOT EXISTS order_memory_resets (
             chat_id INTEGER PRIMARY KEY, forgotten_at TEXT NOT NULL)''')
         db.execute('CREATE TABLE IF NOT EXISTS order_identity (id INTEGER PRIMARY KEY AUTOINCREMENT)')
@@ -188,6 +191,13 @@ def init_db():
         db.execute('CREATE TABLE IF NOT EXISTS forgotten_order_ids (outbox_id INTEGER PRIMARY KEY)')
         db.execute('''CREATE TABLE IF NOT EXISTS order_update_jobs (
             outbox_id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS group_message_receipts (
+            outbox_id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL, peer_key TEXT NOT NULL)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS order_replacements (
+            outbox_id INTEGER PRIMARY KEY, supersedes_outbox_id INTEGER NOT NULL,
+            cancel_random_id INTEGER NOT NULL UNIQUE, cancel_sent INTEGER NOT NULL DEFAULT 0,
+            cancel_message_id INTEGER, ack_message_id INTEGER,
+            original_deleted INTEGER NOT NULL DEFAULT 0)''')
         if 'parent_outbox_id' not in {row[1] for row in db.execute('PRAGMA table_info(order_update_jobs)')}:
             db.execute('ALTER TABLE order_update_jobs ADD COLUMN parent_outbox_id INTEGER')
         db.execute('''UPDATE order_update_jobs SET parent_outbox_id=(
@@ -975,6 +985,8 @@ def forget_expired_orders(db):
     db.execute('''DELETE FROM order_edit_drafts WHERE order_id IN (
         SELECT id FROM confirmed_orders WHERE julianday(confirmed_at)<=julianday(?))''', (order_memory_cutoff(),))
     db.execute('DELETE FROM confirmed_orders WHERE julianday(confirmed_at)<=julianday(?)', (order_memory_cutoff(),))
+    db.execute('''DELETE FROM order_edit_sessions WHERE updated_at<=? OR
+        (order_id IS NOT NULL AND order_id NOT IN (SELECT id FROM confirmed_orders))''', (time.time()-86400,))
 
 
 def backfill_confirmed_orders(db):
@@ -1012,9 +1024,11 @@ def remembered_orders(chat_id):
         rows = db.execute('''SELECT id, details, confirmed_at FROM confirmed_orders
             WHERE chat_id=? ORDER BY id DESC LIMIT 5''', (chat_id,)).fetchall()
         edit = db.execute('SELECT order_id, details FROM order_edit_drafts WHERE chat_id=?', (chat_id,)).fetchone()
+        session = db.execute('SELECT order_id, requested_field FROM order_edit_sessions WHERE chat_id=?', (chat_id,)).fetchone()
     return {'orders': [dict(order_id=i, details=json.loads(d), confirmed_at=datetime.fromisoformat(t)
                            .replace(tzinfo=timezone.utc).astimezone(SHOP_TIMEZONE).isoformat()) for i, d, t in rows],
-            'pending_edit': dict(order_id=edit[0], details=json.loads(edit[1])) if edit else None}
+            'pending_edit': dict(order_id=edit[0], details=json.loads(edit[1])) if edit else None,
+            'selected_edit': dict(order_id=session[0], requested_field=session[1]) if session else None}
 
 
 def departure_passed(details, confirmed_at):
@@ -1030,21 +1044,28 @@ def edit_confirmed_order(db, chat_id, message_id, text, username, extraction, pr
         return None
     pending = db.execute('SELECT order_id, base_revision, details, prices, total FROM order_edit_drafts WHERE chat_id=?',
                          (chat_id,)).fetchone()
+    session = db.execute('SELECT order_id, requested_field FROM order_edit_sessions WHERE chat_id=?', (chat_id,)).fetchone()
     action = command(text)
-    if (pending and extraction.action == 'question' and extraction.order_intent == 'auto'
+    if ((pending or session) and extraction.action == 'question' and extraction.order_intent == 'auto'
             and not clean_patch(extraction) and not action):
         return None
+    if action == 'cancel' and (pending or session):
+        db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        db.execute('DELETE FROM order_edit_sessions WHERE chat_id=?', (chat_id,))
+        return 'Изменения отменены, подтверждённый заказ сохранён.'
     if extraction.order_intent == 'new':
         db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        db.execute('DELETE FROM order_edit_sessions WHERE chat_id=?', (chat_id,))
         return None
     draft = db.execute('SELECT 1 FROM perfume_drafts WHERE chat_id=?', (chat_id,)).fetchone()
     wants_edit = extraction.order_intent == 'amend' or bool(re.search(
         r'измен|помен|замен|вместо|исправ', text.lower()))
-    if not pending and not (extraction.order_intent == 'view' or wants_edit and not draft):
+    if not pending and not session and not (extraction.order_intent == 'view' or wants_edit and not draft):
         return None
     rows = db.execute('''SELECT id, details, prices, total, outbox_id, confirmed_at, revision, username
         FROM confirmed_orders WHERE chat_id=? ORDER BY id DESC LIMIT 10''', (chat_id,)).fetchall()
-    target = pending[0] if pending else extraction.order_id
+    target = pending[0] if pending else (extraction.order_id or (session[0] if session else None))
+    requested_field = extraction.edit_field or (session[1] if session else None)
     if target:
         rows = [r for r in rows if r[0] == target]
     elif len(rows) > 1:
@@ -1054,6 +1075,8 @@ def edit_confirmed_order(db, chat_id, message_id, text, username, extraction, pr
     if not rows:
         return 'Не нашёл этот подтверждённый заказ. Уточните номер заказа.' if target else None
     if len(rows) > 1:
+        db.execute('INSERT OR REPLACE INTO order_edit_sessions VALUES (?, NULL, ?, ?)',
+                   (chat_id, requested_field, time.time()))
         return 'Какой заказ хотите изменить? Укажите номер:\n' + '\n'.join(
             f'№{r[0]} — {json.loads(r[1]).get("delivery_slot")}, '
             + datetime.fromisoformat(r[5]).replace(tzinfo=timezone.utc).astimezone(SHOP_TIMEZONE)
@@ -1062,11 +1085,15 @@ def edit_confirmed_order(db, chat_id, message_id, text, username, extraction, pr
     original = json.loads(raw)
     if extraction.order_intent == 'view':
         return f'Ваш заказ №{order_id}:\n' + details_text(original) + (f'\nИтого: {total}' if total is not None else '')
+    db.execute('INSERT OR REPLACE INTO order_edit_sessions VALUES (?, ?, ?, ?)',
+               (chat_id, order_id, requested_field, time.time()))
     if action == 'cancel':
         db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        db.execute('DELETE FROM order_edit_sessions WHERE chat_id=?', (chat_id,))
         return 'Изменения отменены, подтверждённый заказ сохранён.'
     if departure_passed(original, confirmed_at):
         db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        db.execute('DELETE FROM order_edit_sessions WHERE chat_id=?', (chat_id,))
         return ('Заказ уже отправлен, изменить товары и вкусы нельзя. '
                 'По смене адреса или номера напишите курьеру ' + COURIER_CONTACT + '.')
     if rejected_model:
@@ -1084,7 +1111,9 @@ def edit_confirmed_order(db, chat_id, message_id, text, username, extraction, pr
         merge_order_patch(updated, patch)
     if action == 'confirm' and pending and not patch:
         quote = json.loads(pending[3])
+        previous_total = total
         total = pending[4]
+        amount_changed = previous_total is not None and total is not None and previous_total != total
         changed_models = [i.get('model') for i in order_items(original)] != [i.get('model') for i in order_items(updated)]
         changes = []
         for key, label in [('address', 'Новый адрес'), ('phone', 'Новый номер')]:
@@ -1109,15 +1138,35 @@ def edit_confirmed_order(db, chat_id, message_id, text, username, extraction, pr
             db.execute('UPDATE perfume_outbox SET payload=? WHERE id=?', (payload, original_id))
         else:
             payload = f'Изменение заказа №{order_id}\nКлиент: {customer_identity(chat_id, owner_name or username)}\n' + '\n'.join(changes)
+            if amount_changed:
+                payload = order_payload(updated, chat_id, owner_name or username, quote)
             cursor = db.execute('''INSERT INTO perfume_outbox
                 (chat_id, confirmation_id, payload, random_id, kind) VALUES (?, ?, ?, ?, 'amendment')''',
                 (chat_id, message_id, payload, secrets.randbits(63)))
             db.execute('INSERT INTO order_update_jobs (outbox_id, order_id, parent_outbox_id) VALUES (?, ?, ?)',
                        (cursor.lastrowid, order_id, original_id))
+            if amount_changed:
+                # Cancel the most recent message that supplied a numeric amount, including
+                # model amendments queued by earlier versions of the bot.
+                prior = db.execute('''SELECT queue.id, queue.payload FROM order_update_jobs job
+                    JOIN perfume_outbox queue ON queue.id=job.outbox_id
+                    WHERE job.order_id=? AND queue.id<? ORDER BY queue.id DESC''',
+                    (order_id, cursor.lastrowid)).fetchall()
+                target = next((i for i, body in prior if re.search(r'\n\n\d+\s*$', body)), original_id)
+                db.execute('''INSERT INTO order_replacements
+                    (outbox_id, supersedes_outbox_id, cancel_random_id) VALUES (?, ?, ?)''',
+                    (cursor.lastrowid, target, secrets.randbits(63)))
         db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        db.execute('DELETE FROM order_edit_sessions WHERE chat_id=?', (chat_id,))
         return f'Изменения заказа №{order_id} сохранены.'
     if updated == original:
         db.execute('DELETE FROM order_edit_drafts WHERE chat_id=?', (chat_id,))
+        if requested_field == 'address':
+            return f'Какой новый адрес указать в заказе №{order_id}?'
+        if requested_field == 'phone':
+            return f'Какой новый номер телефона указать в заказе №{order_id}?'
+        if requested_field == 'products':
+            return f'Какие модели, вкусы или количество поменять в заказе №{order_id}?'
         return 'Что хотите изменить в заказе — товары, адрес или номер?'
     if missing_details(updated):
         return 'Для изменения нужны полные данные товара, адрес и номер. Уточните, пожалуйста.'
@@ -1414,6 +1463,13 @@ async def extract_message(ai, text, draft, prices=None, options=None, history=No
                 'return the COMPLETE updated items using the selected confirmed order as the base, '
                 'preserving every unchanged product and quantity. Never copy confirmed products into a NEW '
                 'order. If the customer selects a requested order number, return amend and that order_id. '
+                'selected_edit remembers the selected confirmed order and requested_field across messages. '
+                'For "последний" choose the newest order_id in remembered_orders; "первый" chooses the oldest. '
+                'For "адрес" or "номер" as an answer about what to change, set order_intent=amend and '
+                'edit_field=address or phone, but leave address/phone null until an actual value is provided. '
+                'Preserve a previously requested field when resolving which order. For a standalone new '
+                'address/phone during selected_edit, amend that order rather than starting a new draft. '
+                'Set edit_field=products for choosing to change a model, flavor or quantity. '
                 'Orders can contain several products and quantities. Use items when adding, removing, '
                 'editing or ordering products, including a single product. Return the COMPLETE UPDATED '
                 'basket, preserving unchanged items from current_draft. Each item has model, flavor and '
@@ -1530,6 +1586,93 @@ async def extract_message(ai, text, draft, prices=None, options=None, history=No
     return extraction
 
 
+def group_peer_key(recipient):
+    try:
+        return str(utils.get_peer_id(recipient))
+    except (TypeError, ValueError):
+        return str(recipient)
+
+
+def sent_message_id(result, random_id):
+    for update in getattr(result, 'updates', []):
+        if getattr(update, 'random_id', None) == random_id:
+            return getattr(update, 'id', None)
+    for update in getattr(result, 'updates', []):
+        message = getattr(update, 'message', None)
+        if message is not None and getattr(message, 'out', False):
+            return getattr(message, 'id', None)
+    return getattr(result, 'id', None)
+
+
+def comparable_group_payload(payload):
+    return '\n'.join(line for line in payload.strip().splitlines() if line.strip() != DELIVERY_FEE_NOTE)
+
+
+async def cancellation_target(tg, recipient, target_id):
+    peer_key = group_peer_key(recipient)
+    with connection() as db:
+        receipt = db.execute('SELECT message_id, peer_key FROM group_message_receipts WHERE outbox_id=?',
+                             (target_id,)).fetchone()
+        row = db.execute('SELECT payload, sent FROM perfume_outbox WHERE id=?', (target_id,)).fetchone()
+    if receipt:
+        if receipt[1] != peer_key:
+            raise RuntimeError('Order destination changed')
+        return receipt[0]
+    if not row or not row[1] or not hasattr(tg, 'iter_messages'):
+        raise RuntimeError('Original group message is not available')
+    # Older deployments did not store Telegram message IDs. Only an exact, unique,
+    # outgoing match is safe to use as the target of an accounting cancellation.
+    matches = []
+    async for message in tg.iter_messages(recipient, limit=500):
+        if (getattr(message, 'out', False) and
+                comparable_group_payload(getattr(message, 'raw_text', '') or '') == comparable_group_payload(row[0])):
+            matches.append(message.id)
+            if len(matches) > 1:
+                break
+    if len(matches) != 1:
+        raise RuntimeError('Original group message is missing or ambiguous')
+    with connection() as db, db:
+        db.execute('INSERT OR REPLACE INTO group_message_receipts VALUES (?, ?, ?)',
+                   (target_id, matches[0], peer_key))
+    return matches[0]
+
+
+class AccountingAcknowledgementPending(Exception):
+    pass
+
+
+def reply_message_id(message):
+    return getattr(message, 'reply_to_msg_id', None) or getattr(getattr(message, 'reply_to', None), 'reply_to_msg_id', None)
+
+
+async def confirm_accounting_cancellation(tg, recipient, replacement_id, target, cancel_id):
+    if not hasattr(tg, 'iter_messages') or not hasattr(tg, 'get_entity'):
+        raise AccountingAcknowledgementPending()
+    accountant = await tg.get_entity('templemoney_bot')
+    if not getattr(accountant, 'bot', False) or (getattr(accountant, 'username', '') or '').lower() != 'templemoney_bot':
+        raise RuntimeError('Accounting bot identity could not be verified')
+    messages = [m async for m in tg.iter_messages(recipient, limit=200)]
+    if cancel_id is None:
+        commands = [m.id for m in messages if getattr(m, 'out', False)
+                    and (getattr(m, 'raw_text', '') or '').strip() == '/отмена'
+                    and reply_message_id(m) == target]
+        if len(commands) != 1:
+            raise AccountingAcknowledgementPending()
+        cancel_id = commands[0]
+        with connection() as db, db:
+            db.execute('UPDATE order_replacements SET cancel_message_id=? WHERE outbox_id=?',
+                       (cancel_id, replacement_id))
+    acknowledgements = [m for m in messages if m.id > cancel_id
+        and getattr(m, 'sender_id', None) == accountant.id
+        and 'заказ убран из выручки' in (getattr(m, 'raw_text', '') or '').casefold()
+        and reply_message_id(m) in {target, cancel_id}]
+    if not acknowledgements:
+        raise AccountingAcknowledgementPending()
+    ack_id = min(m.id for m in acknowledgements)
+    with connection() as db, db:
+        db.execute('UPDATE order_replacements SET ack_message_id=? WHERE outbox_id=?', (ack_id, replacement_id))
+
+
 async def deliver_one(tg, recipient, operator_recipient=None):
     if automation_state()[0]:
         return False
@@ -1552,6 +1695,27 @@ async def deliver_one(tg, recipient, operator_recipient=None):
         # Also cover orders queued before this formatting update.
         payload = '\n'.join(line for line in payload.split('\n') if line.strip() != DELIVERY_FEE_NOTE)
     try:
+        with connection() as db:
+            replacement = db.execute('''SELECT supersedes_outbox_id, cancel_random_id, cancel_sent,
+                cancel_message_id, ack_message_id, original_deleted
+                FROM order_replacements WHERE outbox_id=?''', (order_id,)).fetchone()
+        if replacement:
+            target = await asyncio.wait_for(cancellation_target(tg, recipient, replacement[0]), timeout=30)
+            cancel_id = replacement[3]
+            if not replacement[2]:
+                cancel_result = await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
+                    peer=recipient, message='/отмена', random_id=replacement[1],
+                    reply_to=InputReplyToMessage(reply_to_msg_id=target), no_webpage=True)), timeout=30)
+                cancel_id = sent_message_id(cancel_result, replacement[1])
+                with connection() as db, db:
+                    db.execute('''UPDATE order_replacements SET cancel_sent=1, cancel_message_id=?
+                        WHERE outbox_id=?''', (cancel_id, order_id))
+            if not replacement[4]:
+                await asyncio.wait_for(confirm_accounting_cancellation(tg, recipient, order_id, target, cancel_id), timeout=30)
+            if not replacement[5]:
+                await asyncio.wait_for(tg.delete_messages(recipient, [target], revoke=True), timeout=30)
+                with connection() as db, db:
+                    db.execute('UPDATE order_replacements SET original_deleted=1 WHERE outbox_id=?', (order_id,))
         if kind == 'operator' and operator_recipient is not None and operator_recipient != recipient:
             with connection() as db, db:
                 db.execute('INSERT OR IGNORE INTO operator_group_delivery (outbox_id, random_id) VALUES (?, ?)',
@@ -1565,13 +1729,20 @@ async def deliver_one(tg, recipient, operator_recipient=None):
                 with connection() as db, db:
                     db.execute('UPDATE operator_group_delivery SET sent=1 WHERE outbox_id=?', (order_id,))
         # Persist Telegram's deduplication ID across retries and process restarts.
-        await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
+        result = await asyncio.wait_for(tg(functions.messages.SendMessageRequest(
             peer=operator_recipient if kind == 'operator' and operator_recipient is not None else recipient,
             message=payload,
             random_id=random_id, no_webpage=True)), timeout=30)
         with connection() as db, db:
+            telegram_id = sent_message_id(result, random_id)
+            if telegram_id and kind in {'order', 'amendment'}:
+                db.execute('INSERT OR REPLACE INTO group_message_receipts VALUES (?, ?, ?)',
+                           (order_id, telegram_id, group_peer_key(recipient)))
             db.execute('UPDATE perfume_outbox SET sent=1 WHERE id=?', (order_id,))
         print(f'[{"Operator notified" if kind == "operator" else "Order forwarded"}] #{order_id}', flush=True)
+    except AccountingAcknowledgementPending:
+        with connection() as db, db:
+            db.execute('UPDATE perfume_outbox SET next_attempt=? WHERE id=?', (time.time()+3, order_id))
     except Exception as exc:
         wait_seconds = max(min(3600, 15 * 2 ** min(attempts, 8)), getattr(exc, 'seconds', 0))
         with connection() as db, db:

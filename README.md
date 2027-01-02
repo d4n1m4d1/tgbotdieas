@@ -183,3 +183,20 @@ this period. Expiry removes the structured order and pending amendment from conv
 memory, clears earlier conversation context, and prevents legacy migration from restoring
 the order. Total/status lookup cannot fall back to an expired order. Durable delivery records
 remain available so queued group messages can finish sending. Order numbers are never reused.
+
+
+## Replacing an order when its amount changes
+
+Confirmed total changes queue a full replacement with address, phone, basket and the bare
+numeric amount on the final line. The sender first replies /отмена to the previous priced
+message, then waits for Заказ убран из выручки from @templemoney_bot, linked by reply to
+that order or cancellation. It verifies the bot identity and message link before deleting
+the old order message. Only then does it send the full replacement. Cancellation, bot
+acknowledgement, deletion and replacement progress survive retries and restarts. A later
+price change targets the latest priced version. Unsent orders are updated in place.
+Historical messages without saved Telegram IDs require a unique exact outgoing match in
+the recent group history. Missing or ambiguous matches and missing bot acknowledgements
+leave the old message intact and keep the replacement queued.
+
+Edit sessions remember both the selected confirmed order and the field being changed,
+so replies such as Последний, Адрес and the new address continue the same amendment.
