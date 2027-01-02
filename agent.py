@@ -23,7 +23,7 @@ from telethon.tl.types import Channel as TelegramChannel, Chat as TelegramChat, 
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
-OPENROUTER_MODEL = os.getenv('OPENROUTER_MODEL', 'z-ai/glm-5.3')
+OPENROUTER_MODEL = os.getenv('OPENROUTER_MODEL', 'z-ai/glm-5.3-flash')
 DB_DIR = Path(os.getenv('DB_DIR') or BASE_DIR)
 DB_FILENAME = os.getenv('DB_FILENAME', 'parsed_logs.db')
 if Path(DB_FILENAME).name != DB_FILENAME:
