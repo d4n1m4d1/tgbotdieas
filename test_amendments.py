@@ -58,7 +58,10 @@ class AmendmentTests(unittest.TestCase):
         self.confirmed()
         self.message(4, 'Поменяй модель', order_intent='amend', model='Waka solo 2500', prices=self.prices)
         self.message(5, 'да')
-        self.assertIn('Новая сумма: 6000', self.rows('perfume_outbox')[-1][3])
+        payload = self.rows('perfume_outbox')[-1][3]
+        self.assertTrue(payload.endswith('\n\n6000'))
+        self.assertNotIn('Новая сумма:', payload)
+        self.assertNotIn(agent.DELIVERY_FEE_NOTE, payload)
         self.assertEqual(self.rows('confirmed_orders')[0][5], 6000)
 
     def test_day_cutoff_and_no_reopening_next_day(self):

@@ -1094,7 +1094,10 @@ def edit_confirmed_order(db, chat_id, message_id, text, username, extraction, pr
             changes.append('Товары:\n' + '\n'.join(
                 f'{i["model"]} | {i["flavor"]} | {i.get("quantity", 1)} шт.' for i in order_items(updated)))
         if changed_models:
-            changes.append(f'Новая сумма: {total}' if total is not None else 'Новую сумму уточнит оператор.')
+            if total is not None:
+                changes.extend(['', str(total)])
+            else:
+                changes.append('Новую сумму уточнит оператор.')
         db.execute('''UPDATE confirmed_orders SET details=?, prices=?, total=?, revision=revision+1 WHERE id=?''',
                    (json.dumps(updated, ensure_ascii=False), pending[3], total, order_id))
         sent, attempts = db.execute('SELECT sent, attempts FROM perfume_outbox WHERE id=?', (original_id,)).fetchone()
