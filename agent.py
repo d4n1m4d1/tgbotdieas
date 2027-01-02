@@ -974,6 +974,29 @@ def answer_question(db, chat_id, text, extraction, prices=None):
     return answer or 'Уточнит менеджер.'
 
 
+def delivery_status_reply(db, chat_id):
+    row = db.execute('''SELECT details, confirmed_at FROM confirmed_orders
+        WHERE chat_id=? ORDER BY id DESC LIMIT 1''', (chat_id,)).fetchone()
+    if not row:
+        return COURIER_REPLY
+    details = json.loads(row[0])
+    slot = normalize_delivery_slot(details.get('delivery_slot'))
+    if slot not in ('Дневная (16:00)', 'Вечерняя (21:00)'):
+        return COURIER_REPLY
+    departure_time = re.search(r'\d{2}:\d{2}', slot).group(0)
+    if departure_passed(details, row[1]):
+        return ('Ваша доставка уже выехала. По времени приезда напишите курьеру '
+                f'{COURIER_CONTACT}: https://t.me/sulikeeee. Точное время приезда подскажет он.')
+    return f'Ваша доставка ещё не отправилась, она выезжает в {departure_time}.'
+
+
+def delivery_eta_question(text, extraction):
+    return (extraction.question_topic == 'delivery' or bool(re.search(
+        r'через\s*(?:скол|скок)|(?:сколько|скок).{0,20}(?:ждать|ехать)|'
+        r'(?:когда|скоро|где).{0,25}(?:приед|привез|курьер|заказ)|'
+        r'(?:через\s+сколько|когда).{0,25}(?:достав|выезд)', normalized(text))))
+
+
 def order_memory_cutoff():
     return (shop_now().astimezone(timezone.utc) - timedelta(hours=24)).replace(tzinfo=None).isoformat()
 
@@ -1320,7 +1343,8 @@ def process_message(chat_id, message_id, text, username, extraction, prices=None
                     details, chat_id, username, prices)
                 reply = COURIER_REPLY + '\n\n' + continuation
             else:
-                reply = COURIER_REPLY
+                reply = (delivery_status_reply(db, chat_id) if delivery_eta_question(text, extraction)
+                         else COURIER_REPLY)
         elif offer_needed:
             if patch:
                 # Mixed "order details + custom delivery request" must not lose the details.

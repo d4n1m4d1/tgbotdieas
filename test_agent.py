@@ -103,10 +103,11 @@ class WorkflowTests(unittest.TestCase):
                 return kwargs['response_schema'].model_validate(self.result)
         return AI(answer)
 
-    def full_order(self, number=1, username='customer', chat=101, prices=None):
+    def full_order(self, number=1, username='customer', chat=101, prices=None,
+                   delivery_slot='Дневная (16:00)'):
         return self.message(number, 'Хочу одноразку', username, chat, prices=prices,
                             action='order', address='Тестовая улица, 1', phone='+7 700 000 00 00',
-                            model='ELFBAR 23000', flavor='манго', delivery_slot='Дневная (16:00)')
+                            model='ELFBAR 23000', flavor='манго', delivery_slot=delivery_slot)
 
     def test_catalog_no_order(self):
         reply = self.message(1, 'Что есть в наличии?', action='catalog')
@@ -518,6 +519,20 @@ class WorkflowTests(unittest.TestCase):
             db.execute('UPDATE perfume_outbox SET sent=1')
         reply = self.message(5, 'Мой заказ отправлен?', action='question', question_topic='order_status')
         self.assertIn('Передана оператору', reply)
+
+    def test_delivery_eta_uses_confirmed_slot_and_current_time(self):
+        for chat, slot, hour in ((101, 'Дневная (16:00)', 16), (102, 'Вечерняя (21:00)', 21)):
+            with self.subTest(slot=slot):
+                self.full_order(number=1, chat=chat, delivery_slot=slot)
+                self.message(2, 'Подтверждаю', chat=chat)
+                reply = self.message(3, 'Через скок приедет?', chat=chat, action='question')
+                self.assertIn('ещё не отправилась', reply)
+                self.assertIn(f'в {slot[-6:-1]}', reply)
+                self.clock_mock.return_value = datetime(2027, 1, 2, hour, 0, tzinfo=agent.SHOP_TIMEZONE)
+                reply = self.message(4, 'Через скок приедет?', chat=chat, action='question')
+                self.assertIn('уже выехала', reply)
+                self.assertIn('@sulikeeee', reply)
+                self.clock_mock.return_value = datetime(2027, 1, 2, 15, 0, tzinfo=agent.SHOP_TIMEZONE)
 
     def test_unknown_question_does_not_restart_collection(self):
         self.full_order()
