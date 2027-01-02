@@ -35,7 +35,8 @@ ORDER_DESTINATION = os.getenv('ORDER_DESTINATION')
 DELIVERY_TIMES = 'Дневная выезжает в 16:00\nВечерняя выезжает в 21:00'
 DELIVERY_FEE = 1000
 DELIVERY_FEE_NOTE = f'Доставка: +{DELIVERY_FEE} за весь заказ.'
-TERMS = 'Оплата только наличными.\n' + DELIVERY_TIMES
+DELIVERY_LOCATION = 'Доставка только до подъезда. Если есть шлагбаум — до шлагбаума.'
+TERMS = 'Оплата только наличными.\n' + DELIVERY_TIMES + '\n' + DELIVERY_LOCATION
 FIELD_LABELS = {
     'address': 'адрес доставки',
     'phone': 'номер телефона с кодом страны',
@@ -853,7 +854,7 @@ def customer_identity(chat_id, username):
 
 
 def summary_reply(details, chat_id, username, prices=None):
-    terms = ('Оплата только наличными.\nВечерняя выезжает в 21:00'
+    terms = ('Оплата только наличными.\nВечерняя выезжает в 21:00\n' + DELIVERY_LOCATION
              if shop_now().hour >= 16 else TERMS)
     return ('Всё верно?\n' + details_text(details)
             + '\nTelegram: ' + customer_identity(chat_id, username) + '\n' + terms
@@ -954,7 +955,7 @@ def answer_question(db, chat_id, text, extraction, prices=None):
     if topic == 'payment':
         return 'Только наличными. Перевод, карта, Kaspi, QR — нет.'
     if topic == 'delivery':
-        return DELIVERY_TIMES
+        return DELIVERY_TIMES + '\n' + DELIVERY_LOCATION
     if topic == 'pickup':
         return 'Самовывоза нет — только доставка.'
     if topic == 'delivery_fee':
@@ -1534,6 +1535,8 @@ async def extract_message(ai, text, draft, prices=None, options=None, history=No
                 'about payment, and delivery times ONLY if asked about delivery times. Never append payment '
                 'or delivery boilerplate to unrelated answers. Use ONLY these verified shop facts: payment is cash only (no transfers, '
                 'cards, Kaspi or QR); delivery runs are "Дневная выезжает в 16:00" and '
+                'delivery is ONLY to the building entrance (до подъезда); if there is a barrier, '
+                'delivery is to the barrier (до шлагбаума). Never promise delivery to an apartment or floor. '
                 '"Вечерняя выезжает в 21:00"; delivery adds +1000 to the item price; '
                 'pickup is not available, delivery only; '
                 f'catalog is {CATALOG_URL}; orders go to the configured seller group after customer confirmation; '
